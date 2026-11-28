@@ -22,7 +22,7 @@ import {
 } from './database.ts';
 import { indexStoreContract } from './index-store-contract.ts';
 import { MemoryIndexStore } from './memory-index-store.ts';
-import { MIGRATIONS, SCHEMA_VERSION } from './schema.ts';
+import { storeMigrations, storeSchemaVersion } from './native.ts';
 import { SqliteIndexStore } from './sqlite-index-store.ts';
 import { SqliteVectorStore } from './sqlite-vector-store.ts';
 import type { IndexedFile } from './types.ts';
@@ -53,7 +53,9 @@ const dbPath = () => join(makeTree({}), '.anvesa', 'index.db');
 
 /** These modules as import paths, so another process can load the same code this one is testing. */
 const STORE_MODULE_URL = fileURLToPath(new URL('./database.ts', import.meta.url));
-const SCHEMA_MODULE_URL = fileURLToPath(new URL('./schema.ts', import.meta.url));
+const SCHEMA_MODULE_URL = fileURLToPath(new URL('./native.ts', import.meta.url));
+const MIGRATIONS = storeMigrations();
+const SCHEMA_VERSION = storeSchemaVersion();
 
 /** Hold the write lock, say so on stdout, and keep it for `holdMs`. */
 const HOLDS_THE_WRITE_LOCK = `
@@ -72,7 +74,8 @@ db.close();
 const UPGRADES_THE_INDEX = `
 import { Database } from 'bun:sqlite';
 const [schemaUrl, target, holdMs] = process.argv.slice(2);
-const { MIGRATIONS } = await import(schemaUrl);
+const { storeMigrations } = await import(schemaUrl);
+const MIGRATIONS = storeMigrations();
 const db = new Database(target);
 db.exec('PRAGMA busy_timeout = 0');
 db.exec('BEGIN IMMEDIATE');

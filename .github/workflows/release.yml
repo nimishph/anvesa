@@ -31,6 +31,8 @@ jobs:
           node-version: 24
       - uses: dtolnay/rust-toolchain@stable
       - run: bun install --frozen-lockfile
+      # The index store runs on the native addon; the tests need it built.
+      - run: bun run native:build
       - run: bun run check
       - run: bun run package
       - run: bun run smoke

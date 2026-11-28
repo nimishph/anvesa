@@ -492,8 +492,14 @@ cli -> retriever -> indexer -> dense -> structural -> syntax -> core
 Each package may import only the ones to its right, and only through their `src/index.ts`
 (`.dependency-cruiser.cjs`). `embedder` implements `dense`'s `Embedder`; `eval` measures the rest.
 
+The index store runs on the Rust addon (`crates/anvesa-store`, through `crates/anvesa-napi`): it
+opens the index, owns its schema (`crates/anvesa-store/migrations`) and runs the store's
+statements. Build it once after cloning, and again after changing anything under `crates/`, with
+`bun run native:build`; it needs a Rust toolchain.
+
 | Command | What it does |
 |---|---|
+| `bun run native:build` | build the Rust addon into `crates/anvesa-napi/anvesa_napi.node` |
 | `bun run check` | lint, typecheck, boundaries, tests |
 | `bun run lint` / `lint:fix` | Biome |
 | `bun run typecheck` | `tsc --noEmit` |
