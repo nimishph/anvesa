@@ -1,4 +1,3 @@
-import type { Database, SQLQueryBindings } from 'bun:sqlite';
 import {
   decodeCursor,
   encodeCursor,
@@ -17,6 +16,7 @@ import type {
   TypeFact,
 } from '../extract/index.ts';
 import { allRows, getRow, StoreDatabase, type StoreOptions, statement } from './database.ts';
+import type { Database, SQLQueryBindings } from './native.ts';
 import type {
   CallQuery,
   CallRecord,

@@ -1,6 +1,9 @@
 use napi::bindgen_prelude::{Float32Array, Uint8Array};
 use napi_derive::napi;
 
+mod store;
+pub use store::*;
+
 #[napi(object)]
 #[derive(Debug, Clone)]
 pub struct ScoredIndex {

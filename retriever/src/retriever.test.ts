@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { InvalidArgumentError } from '@cntxt-labs/anvesa-core';
 import { type Embedder, inputFile } from '@cntxt-labs/anvesa-dense';
-import { MIGRATIONS, SCHEMA_VERSION } from '@cntxt-labs/anvesa-indexer';
+import { storeMigrations, storeSchemaVersion } from '@cntxt-labs/anvesa-indexer';
 import { npmPackageSource, SyntaxRuntime } from '@cntxt-labs/anvesa-syntax';
 import { loadChannelModule } from './channel-module.ts';
 import { loadProjectConfig, validateProjectConfig } from './config.ts';
@@ -30,6 +30,9 @@ import { fuse } from './fuse.ts';
 import type { HubReport, RankingEvent } from './learned-ranker.ts';
 import { fenceUntrusted } from './render.ts';
 import { Retriever, type SearchPage } from './retriever.ts';
+
+const MIGRATIONS = storeMigrations();
+const SCHEMA_VERSION = storeSchemaVersion();
 
 type SearchEvent = Extract<RankingEvent, { kind: 'search' }>;
 
@@ -149,7 +152,9 @@ function firstReleaseIndex(path: string): void {
 }
 
 function schemaVersionOf(path: string): number {
-  const raw = new Database(path, { readonly: true });
+  // Not read-only: macOS's system SQLite (bun:sqlite's there) cannot open a WAL index read-only
+  // once the store's SQLite has closed it cleanly and removed its -wal file. Nothing is written.
+  const raw = new Database(path, { readwrite: true });
   const version = (raw.query('PRAGMA user_version').get() as { user_version: number }).user_version;
   raw.close();
   return version;

@@ -1,4 +1,3 @@
-import type { Database } from 'bun:sqlite';
 import {
   type Card,
   type ChannelStats,
@@ -18,6 +17,7 @@ import {
 } from '@cntxt-labs/anvesa-dense';
 import { StoreCorruptError } from '../errors.ts';
 import { allRows, getRow, MEMORY_DATABASE, type StoreDatabase, statement } from './database.ts';
+import type { Database } from './native.ts';
 
 /** How often a scan checks its deadline. A pacing interval, not a limit on what is searched. */
 const DEADLINE_CHECK_EVERY = 1024;
