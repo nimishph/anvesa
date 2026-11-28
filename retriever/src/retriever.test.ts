@@ -152,7 +152,9 @@ function firstReleaseIndex(path: string): void {
 }
 
 function schemaVersionOf(path: string): number {
-  const raw = new Database(path, { readonly: true });
+  // Not read-only: macOS's system SQLite (bun:sqlite's there) cannot open a WAL index read-only
+  // once the store's SQLite has closed it cleanly and removed its -wal file. Nothing is written.
+  const raw = new Database(path, { readwrite: true });
   const version = (raw.query('PRAGMA user_version').get() as { user_version: number }).user_version;
   raw.close();
   return version;
