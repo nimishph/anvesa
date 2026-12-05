@@ -4,6 +4,7 @@ pub mod models;
 pub mod reader;
 pub mod scan;
 pub mod schema;
+pub mod write;
 
 pub use database::{
     exec, is_locked, sqlite_code, DatabaseError, OpenOptions, SqliteFailure, StoreBackup,
@@ -14,3 +15,7 @@ pub use models::{CallEdge, IndexStats, StoredHit, SymbolRow};
 pub use reader::IndexReader;
 pub use scan::{open_for_scan, scan_vectors, Connection, ScanError, ScanHit, ScanOptions};
 pub use schema::{Migration, MIGRATIONS, SCHEMA_VERSION};
+pub use write::{
+    clear_file, write_file, CallWrite, ExportWrite, FileWrite, ImportWrite, SymbolWrite,
+    TypeBindingWrite, WexprWrite,
+};

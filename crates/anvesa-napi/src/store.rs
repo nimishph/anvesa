@@ -9,8 +9,8 @@
 //! - `{ "kind": "parameter", "index": 0, "message": "…" }` for a value SQLite cannot bind.
 
 use anvesa_store::{
-    exec, sqlite_code, DatabaseError, OpenOptions, SqliteFailure, StoreDatabase, MIGRATIONS,
-    SCHEMA_VERSION,
+    clear_file, exec, sqlite_code, write_file, DatabaseError, FileWrite, OpenOptions,
+    SqliteFailure, StoreDatabase, MIGRATIONS, SCHEMA_VERSION,
 };
 use napi::bindgen_prelude::{Uint32Array, Uint8Array};
 use napi::{JsUnknown, Status, ValueType};
@@ -308,6 +308,26 @@ impl NativeStoreDatabase {
     #[napi]
     pub fn exec(&self, sql: String) -> napi::Result<()> {
         exec(self.database()?.connection(), &sql).map_err(|failure| sqlite_failure(&failure))
+    }
+
+    /// Replace one file's rows with `file`, a `FileWrite` as JSON text: one call per file, not one
+    /// per row. The caller holds the transaction.
+    #[napi]
+    pub fn write_file(&self, file: String) -> napi::Result<()> {
+        let file: FileWrite = serde_json::from_str(&file).map_err(|failure| {
+            thrown(json!({
+                "kind": "parameter",
+                "index": 0,
+                "message": format!("not a file write: {failure}"),
+            }))
+        })?;
+        write_file(self.database()?.connection(), &file).map_err(|failure| sqlite_failure(&failure))
+    }
+
+    /// Remove everything held for `path`, indexed or quarantined, and say whether anything was.
+    #[napi]
+    pub fn clear_file(&self, path: String) -> napi::Result<bool> {
+        clear_file(self.database()?.connection(), &path).map_err(|failure| sqlite_failure(&failure))
     }
 
     /// Run one statement with `params`, discarding any rows, and say what it changed.

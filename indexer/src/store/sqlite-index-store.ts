@@ -304,8 +304,6 @@ function quarantineOf(row: QuarantineRow): FileQuarantine {
   };
 }
 
-const flag = (value: boolean): number => (value ? 1 : 0);
-
 /** The index store on SQLite. Every write replaces one file's rows in a single transaction. */
 export class SqliteIndexStore implements IndexStore {
   readonly #database: StoreDatabase;
@@ -361,112 +359,62 @@ export class SqliteIndexStore implements IndexStore {
   }
 
   async replaceFile(file: IndexedFile): Promise<void> {
-    this.#database.transaction('store a file', (db) => {
-      clearFile(db, file.path);
-      const { facts } = file;
-      statement(
-        db,
-        `INSERT INTO files (path, language, package_root, repo, size, mtime_ms, content_hash,
-           has_syntax_errors, imports_supported, unnamed_calls, computed_imports)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run(
-        file.path,
-        file.language,
-        file.packageRoot ?? null,
-        file.repo,
-        file.size,
-        file.mtimeMs,
-        file.contentHash,
-        flag(facts.hasSyntaxErrors),
-        flag(facts.importsSupported),
-        facts.gaps.unnamedCalls,
-        facts.gaps.computedImports,
-      );
-
-      const insertSymbol = statement(
-        db,
-        `INSERT INTO symbols (path, seq, ${SYMBOL_COLUMNS.replace('path, ', '')})
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      );
-      facts.symbols.forEach((symbol, seq) => {
-        insertSymbol.run(
-          file.path,
-          seq,
-          symbol.id,
-          symbol.name,
-          symbol.baseName,
-          symbol.kind,
-          symbol.parentId ?? null,
-          symbol.exported === undefined ? null : flag(symbol.exported),
-          symbol.startLine,
-          symbol.endLine,
-          symbol.signature ?? null,
-          symbol.params ?? null,
-          symbol.doc ?? null,
-          symbol.aliasOf ?? null,
-        );
-      });
-
-      const insertCall = statement(
-        db,
-        `INSERT INTO calls (path, seq, from_symbol, name, receiver_kind, receiver_name, kind, line)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      );
-      facts.calls.forEach((call, seq) => {
-        insertCall.run(
-          file.path,
-          seq,
-          call.from ?? null,
-          call.name,
-          call.receiver?.kind ?? null,
-          receiverName(call.receiver),
-          call.kind,
-          call.line,
-        );
-      });
-
-      const insertImport = statement(
-        db,
-        `INSERT INTO imports (path, seq, specifier, kind, relative, type_only, bindings, line)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      );
-      facts.imports.forEach((entry, seq) => {
-        insertImport.run(
-          file.path,
-          seq,
-          entry.specifier,
-          entry.kind,
-          flag(entry.relative),
-          flag(entry.typeOnly),
-          JSON.stringify(entry.bindings),
-          entry.line,
-        );
-      });
-
-      const insertExport = statement(
-        db,
-        'INSERT INTO exports (path, seq, name, local, line) VALUES (?, ?, ?, ?, ?)',
-      );
-      facts.exports.forEach((entry, seq) => {
-        insertExport.run(file.path, seq, entry.name, entry.local, entry.line);
-      });
-
-      const insertType = statement(
-        db,
-        'INSERT INTO type_bindings (path, seq, scope, name, type, origin) VALUES (?, ?, ?, ?, ?, ?)',
-      );
-      (facts.types ?? []).forEach((entry, seq) => {
-        insertType.run(file.path, seq, entry.scope, entry.name, entry.type, entry.origin);
-      });
-
-      if (file.wexpr) {
-        statement(db, 'INSERT INTO wexpr_cache (path, format_version, text) VALUES (?, ?, ?)').run(
-          file.path,
-          file.wexpr.formatVersion,
-          file.wexpr.text,
-        );
-      }
-    });
+    const { facts } = file;
+    this.#database.transaction('store a file', (db) =>
+      db.writeFile({
+        path: file.path,
+        language: file.language,
+        packageRoot: file.packageRoot ?? null,
+        repo: file.repo,
+        size: file.size,
+        mtimeMs: file.mtimeMs,
+        contentHash: file.contentHash,
+        hasSyntaxErrors: facts.hasSyntaxErrors,
+        importsSupported: facts.importsSupported,
+        unnamedCalls: facts.gaps.unnamedCalls,
+        computedImports: facts.gaps.computedImports,
+        symbols: facts.symbols.map((symbol) => ({
+          id: symbol.id,
+          name: symbol.name,
+          baseName: symbol.baseName,
+          kind: symbol.kind,
+          parentId: symbol.parentId ?? null,
+          exported: symbol.exported ?? null,
+          startLine: symbol.startLine,
+          endLine: symbol.endLine,
+          signature: symbol.signature ?? null,
+          params: symbol.params ?? null,
+          doc: symbol.doc ?? null,
+          aliasOf: symbol.aliasOf ?? null,
+        })),
+        calls: facts.calls.map((call) => ({
+          from: call.from ?? null,
+          name: call.name,
+          receiverKind: call.receiver?.kind ?? null,
+          receiverName: receiverName(call.receiver),
+          kind: call.kind,
+          line: call.line,
+        })),
+        imports: facts.imports.map((entry) => ({
+          specifier: entry.specifier,
+          kind: entry.kind,
+          relative: entry.relative,
+          typeOnly: entry.typeOnly,
+          bindings: JSON.stringify(entry.bindings),
+          line: entry.line,
+        })),
+        exports: facts.exports.map(({ name, local, line }) => ({ name, local, line })),
+        types: (facts.types ?? []).map(({ scope, name, type, origin }) => ({
+          scope,
+          name,
+          type,
+          origin,
+        })),
+        wexpr: file.wexpr
+          ? { formatVersion: file.wexpr.formatVersion, text: file.wexpr.text }
+          : null,
+      }),
+    );
   }
 
   async quarantineFile(entry: FileQuarantine): Promise<void> {
@@ -837,7 +785,5 @@ export class SqliteIndexStore implements IndexStore {
 
 /** Remove everything held for a path, indexed or quarantined. Returns whether anything was. */
 function clearFile(db: Database, path: string): boolean {
-  const indexed = statement(db, 'DELETE FROM files WHERE path = ?').run(path).changes;
-  const quarantined = statement(db, 'DELETE FROM file_quarantine WHERE path = ?').run(path).changes;
-  return indexed + quarantined > 0;
+  return db.clearFile(path);
 }
