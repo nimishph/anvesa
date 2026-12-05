@@ -1,0 +1,401 @@
+{
+  "$comment": "The anvesa command tree: root, commands, subcommands, flags. Every node has id, name and description; children nest. Command ids are the registry ids (resource:cmd_name); a subcommand adds .<sub>, a flag adds /--<flag>. Mapped from cli/src/cmd/commands/ and cli/src/options.ts on 2026-12-05; written by hand, so it can drift from the code.",
+  "id": "anvesa",
+  "name": "anvesa",
+  "description": "Local code search: search by meaning with anvesa's own encoders plus structural search (WQL), as a CLI and an MCP server.",
+  "children": [
+    { "id": "anvesa/--root", "name": "--root <dir>", "description": "Use this project root instead of the nearest directory with a .anvesa/ in it." },
+    { "id": "anvesa/--json", "name": "--json", "description": "Print the result as JSON." },
+    { "id": "anvesa/--limit", "name": "--limit N", "description": "Return at most N results." },
+    { "id": "anvesa/--cursor", "name": "--cursor <token>", "description": "Continue a paged result from this token." },
+    { "id": "anvesa/--channel", "name": "--channel <name>", "description": "Use only this channel (repeatable)." },
+    { "id": "anvesa/--no-embed", "name": "--no-embed | --no-dense", "description": "Structure and graph only: no embedding pass and no dense channels." },
+    { "id": "anvesa/--no-network", "name": "--no-network", "description": "Audit mode: block every outbound connection and report the attempts (or ANVESA_NO_NETWORK=1)." },
+    { "id": "anvesa/--models", "name": "--models <dir>", "description": "Read models from this directory." },
+    { "id": "anvesa/--model", "name": "--model <id>", "description": "Use this encoder for the run." },
+    { "id": "anvesa/--format", "name": "--format <fmt>", "description": "Output format." },
+    { "id": "anvesa/--compact", "name": "--compact", "description": "Shorter output." },
+    { "id": "anvesa/--full", "name": "--full | --expand", "description": "Print each result's card under its row." },
+    { "id": "anvesa/--help", "name": "--help, -h", "description": "Print help for anvesa or for one command." },
+
+    {
+      "id": "project:init",
+      "name": "init",
+      "description": "Set up a project: config files, a parser for each language, the skill, an encoder, and an anvesa section in AGENTS.md or CLAUDE.md.",
+      "children": [
+        { "id": "project:init/--force", "name": "--force", "description": "Overwrite config files that already exist." },
+        { "id": "project:init/--yes", "name": "--yes, -y", "description": "Accept every proposal without asking." },
+        { "id": "project:init/--model", "name": "--model <id>", "description": "Pick the encoder." },
+        { "id": "project:init/--no-download", "name": "--no-download", "description": "Only report what it would fetch." },
+        { "id": "project:init/--agents-file", "name": "--agents-file <path>", "description": "Keep the anvesa section in this file instead of AGENTS.md or CLAUDE.md." },
+        { "id": "project:init/--no-agents-file", "name": "--no-agents-file", "description": "Do not write an anvesa section to any agents file." },
+        { "id": "project:init/--agent", "name": "--agent claude|opencode|codex", "description": "Which agent to offer the skill for." },
+        { "id": "project:init/--no-skill", "name": "--no-skill", "description": "Do not offer the skill." }
+      ]
+    },
+    { "id": "project:status", "name": "status", "description": "What is indexed, and by which channels and model." },
+    {
+      "id": "project:where",
+      "name": "where [root|config|index|models]",
+      "description": "The project in use, how it was found, and its paths.",
+      "children": [
+        { "id": "project:where.root", "name": "root", "description": "Print only the project root." },
+        { "id": "project:where.config", "name": "config", "description": "Print only the config path." },
+        { "id": "project:where.index", "name": "index", "description": "Print only the index path." },
+        { "id": "project:where.models", "name": "models", "description": "Print only the models path." }
+      ]
+    },
+    {
+      "id": "project:ui",
+      "name": "ui",
+      "description": "Open the web dashboard in a browser; its Settings view edits .anvesa/config.json.",
+      "children": [
+        { "id": "project:ui/--port", "name": "--port <number>", "description": "Serve on this port." },
+        { "id": "project:ui/--no-open", "name": "--no-open", "description": "Do not open a browser." },
+        { "id": "project:ui/--search", "name": "--search <q>, -q", "description": "Open with this search." },
+        { "id": "project:ui/--mode", "name": "--mode fused|semantic|structural", "description": "Search mode to open with." },
+        { "id": "project:ui/--wql", "name": "--wql <expr>", "description": "Open with this WQL query." },
+        { "id": "project:ui/--symbol", "name": "--symbol <name>", "description": "Open on this symbol." },
+        { "id": "project:ui/--view", "name": "--view search|graph|wql|status|settings", "description": "Which view to open." },
+        { "id": "project:ui/--repomap", "name": "--repomap", "description": "Open on the repomap." },
+        { "id": "project:ui/--routes", "name": "--routes", "description": "Open on the routes." },
+        { "id": "project:ui/--scope", "name": "--scope <path>", "description": "Only results under this path." }
+      ]
+    },
+
+    {
+      "id": "index:index",
+      "name": "index",
+      "description": "Bring the index up to date.",
+      "children": [
+        { "id": "index:index/--force", "name": "--force", "description": "Re-index files that have not changed." },
+        { "id": "index:index/--retry-quarantined", "name": "--retry-quarantined", "description": "Screen quarantined files again." },
+        { "id": "index:index/--scope", "name": "--scope <path>", "description": "Index only this path." },
+        { "id": "index:index/--show-walk", "name": "--show-walk", "description": "Print each path the walk offers and its outcome, on stderr." }
+      ]
+    },
+    {
+      "id": "index:fragments",
+      "name": "fragments <subcommand>",
+      "description": "Keep the index in one database per fragment.",
+      "children": [
+        { "id": "index:fragments.status", "name": "status", "description": "Whether fragments are on, and which there are." },
+        {
+          "id": "index:fragments.propose",
+          "name": "propose",
+          "description": "Propose fragments for this project.",
+          "children": [
+            { "id": "index:fragments.propose/--tier", "name": "--tier path|clusters", "description": "Split by path (default) or by clusters." },
+            { "id": "index:fragments.propose/--resolution", "name": "--resolution <n>", "description": "Cluster resolution for the clusters tier." },
+            { "id": "index:fragments.propose/--labels", "name": "--labels <file>", "description": "Names for the clusters, read from a file." },
+            { "id": "index:fragments.propose/--write", "name": "--write", "description": "Write the manifest (which is committed)." },
+            { "id": "index:fragments.propose/--force", "name": "--force", "description": "Overwrite a manifest that exists." }
+          ]
+        },
+        { "id": "index:fragments.enable", "name": "enable", "description": "Turn fragments on." },
+        { "id": "index:fragments.disable", "name": "disable", "description": "Turn fragments off." },
+        { "id": "index:fragments.settle", "name": "settle", "description": "Settle the fragments." }
+      ]
+    },
+    {
+      "id": "search:federation",
+      "name": "federation <subcommand>",
+      "description": "Repositories federated in .anvesa/workspace.json.",
+      "children": [
+        { "id": "search:federation.status", "name": "status", "description": "Inspect the federated repositories." }
+      ]
+    },
+
+    {
+      "id": "search:search",
+      "name": "search <question>",
+      "description": "Fused search over every channel and, for WQL, the structure; one row per result. Takes conjunctions: 'save user && //function'.",
+      "children": [
+        { "id": "search:search/--wql", "name": "--wql <wql>", "description": "Add a structural query." },
+        { "id": "search:search/--exclude", "name": "--exclude <lane>", "description": "Leave a lane out (repeatable)." },
+        { "id": "search:search/--weight", "name": "--weight <lane>=<n>", "description": "Weight a lane (repeatable)." },
+        { "id": "search:search/--federated", "name": "--federated", "description": "Search the federated repositories too." },
+        { "id": "search:search/--repo", "name": "--repo <name>", "description": "Search this federated repository (repeatable)." },
+        { "id": "search:search/--scope", "name": "--scope <path>", "description": "Only results from this path or under it." }
+      ]
+    },
+    {
+      "id": "search:query",
+      "name": "query '<wql>'",
+      "description": "Structural query in WQL, e.g. '//function[@name=\"parse\"]'.",
+      "children": [
+        { "id": "search:query/--semantic", "name": "--semantic <q>", "description": "Rank the matches by meaning too." },
+        { "id": "search:query/--scope", "name": "--scope <path>", "description": "Only results from this path or under it." }
+      ]
+    },
+    {
+      "id": "search:retrieve",
+      "name": "retrieve <channel> <q>",
+      "description": "One channel on its own.",
+      "children": [
+        { "id": "search:retrieve/--scope", "name": "--scope <path>", "description": "Only results from this path or under it." }
+      ]
+    },
+    {
+      "id": "search:diagnose",
+      "name": "diagnose <question> --expect <path>",
+      "description": "Why a file did not come up.",
+      "children": [
+        { "id": "search:diagnose/--expect", "name": "--expect <path>", "description": "The file that should have come up (required)." },
+        { "id": "search:diagnose/--depth", "name": "--depth N", "description": "How far to look." }
+      ]
+    },
+    {
+      "id": "extend:pattern",
+      "name": "pattern <subcommand>",
+      "description": "Declarative structural patterns.",
+      "children": [
+        { "id": "extend:pattern.list", "name": "list", "description": "Every pattern, from every tier." },
+        {
+          "id": "extend:pattern.run",
+          "name": "run <name> [param=val...]",
+          "description": "Run a pattern.",
+          "children": [
+            { "id": "extend:pattern.run/--limit", "name": "--limit N", "description": "Return at most N results." },
+            { "id": "extend:pattern.run/--cursor", "name": "--cursor <token>", "description": "Continue a paged result." }
+          ]
+        },
+        { "id": "extend:pattern.check", "name": "check <name>", "description": "Check a pattern; shows its WQL and every warning." }
+      ]
+    },
+
+    {
+      "id": "graph:callers",
+      "name": "callers <symbol>",
+      "description": "Who calls a symbol (id, name, or path:line).",
+      "children": [
+        { "id": "graph:callers/--resolved-only", "name": "--resolved-only", "description": "Leave out ambiguous dynamic call sites." }
+      ]
+    },
+    { "id": "graph:callees", "name": "callees <symbol>", "description": "What a symbol calls." },
+    { "id": "graph:neighbors", "name": "neighbors <symbol>", "description": "Callers and callees together." },
+    {
+      "id": "graph:dependents",
+      "name": "dependents <path>",
+      "description": "Files that import a file.",
+      "children": [
+        { "id": "graph:dependents/--depth", "name": "--depth N", "description": "Follow imports this many levels." },
+        { "id": "graph:dependents/--limit", "name": "--limit N", "description": "Return at most N files." },
+        { "id": "graph:dependents/--types", "name": "--types", "description": "Count type-only imports too." },
+        { "id": "graph:dependents/--federated", "name": "--federated", "description": "Look in federated repositories too." },
+        { "id": "graph:dependents/--repo", "name": "--repo <name>", "description": "Look in this federated repository." }
+      ]
+    },
+    { "id": "graph:explain", "name": "explain", "description": "What the project is made of." },
+    {
+      "id": "graph:map",
+      "name": "map [dir]",
+      "description": "Graph-weighted architectural repomap.",
+      "children": [
+        { "id": "graph:map/--depth", "name": "--depth N", "description": "How deep to go." },
+        { "id": "graph:map/--budget", "name": "--budget N", "description": "Token budget for the map." }
+      ]
+    },
+    {
+      "id": "graph:routes",
+      "name": "routes [method] [path]",
+      "description": "HTTP routes across Laravel, Express, Next.js and FastAPI.",
+      "children": [
+        { "id": "graph:routes/--method", "name": "--method <verb>", "description": "Only routes with this HTTP method." },
+        { "id": "graph:routes/--path", "name": "--path <path>", "description": "Only routes matching this path." },
+        { "id": "graph:routes/--framework", "name": "--framework <name>", "description": "Only routes of this framework." }
+      ]
+    },
+
+    {
+      "id": "extend:channel",
+      "name": "channel <subcommand>",
+      "description": "Custom dense channels.",
+      "children": [
+        {
+          "id": "extend:channel.add",
+          "name": "add <name> (make, create)",
+          "description": "Scaffold a channel module if there is none, then register it.",
+          "children": [
+            { "id": "extend:channel.add/--template", "name": "--template file|ast|external", "description": "Which scaffold to start from." }
+          ]
+        },
+        { "id": "extend:channel.list", "name": "list", "description": "Every channel." },
+        { "id": "extend:channel.show", "name": "show <name>", "description": "One channel in detail." },
+        { "id": "extend:channel.test", "name": "test <name>", "description": "Try a channel." },
+        {
+          "id": "extend:channel.index",
+          "name": "index <name>",
+          "description": "Index one channel.",
+          "children": [
+            { "id": "extend:channel.index/--force", "name": "--force", "description": "Re-index what has not changed." }
+          ]
+        },
+        { "id": "extend:channel.pin", "name": "pin <name>", "description": "Hold a channel's module to its checksum." },
+        { "id": "extend:channel.remove", "name": "remove <name>", "description": "Unregister a channel." }
+      ]
+    },
+    {
+      "id": "extend:grammar",
+      "name": "grammar <subcommand>",
+      "description": "Parsers.",
+      "children": [
+        { "id": "extend:grammar.list", "name": "list", "description": "Installed parsers." },
+        {
+          "id": "extend:grammar.install",
+          "name": "install <language>",
+          "description": "Install a parser.",
+          "children": [
+            { "id": "extend:grammar.install/--from", "name": "--from <file|dir|tarball>", "description": "Install from a local source." },
+            { "id": "extend:grammar.install/--download", "name": "--download", "description": "Fetch it." },
+            { "id": "extend:grammar.install/--user", "name": "--user", "description": "Install for the user, not the project." },
+            { "id": "extend:grammar.install/--force", "name": "--force", "description": "Update the lock." }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "extend:mapping",
+      "name": "mapping <subcommand>",
+      "description": "How a language's syntax becomes an outline.",
+      "children": [
+        { "id": "extend:mapping/--user", "name": "--user", "description": "Work in the user tier instead of the project's." },
+        { "id": "extend:mapping.list", "name": "list", "description": "Every mapping." },
+        { "id": "extend:mapping.show", "name": "show <language>", "description": "The mapping in effect." },
+        {
+          "id": "extend:mapping.train",
+          "name": "train <language>",
+          "description": "Learn from code and extend the mapping in effect.",
+          "children": [
+            { "id": "extend:mapping.train/--samples", "name": "--samples <dir|file> [more...]", "description": "Code to learn from." },
+            { "id": "extend:mapping.train/--replace", "name": "--replace", "description": "Learn from scratch." },
+            { "id": "extend:mapping.train/--min-samples", "name": "--min-samples N", "description": "Samples a node type needs (default 10)." },
+            { "id": "extend:mapping.train/--min-files", "name": "--min-files N", "description": "Files a new node type must occur in (default 3)." },
+            { "id": "extend:mapping.train/--min-share", "name": "--min-share <x>", "description": "Smallest share a node type needs." },
+            { "id": "extend:mapping.train/--assist", "name": "--assist", "description": "Ask a language model about what is left (OPENROUTER_API_KEY)." },
+            { "id": "extend:mapping.train/--assist-model", "name": "--assist-model <id>", "description": "Which model --assist asks." },
+            { "id": "extend:mapping.train/--assist-refresh", "name": "--assist-refresh", "description": "Ask again instead of using cached answers." },
+            { "id": "extend:mapping.train/--tags", "name": "--tags <tags.scm>", "description": "Start from the grammar's own definitions and calls." },
+            { "id": "extend:mapping.train/--name", "name": "--name <name>", "description": "Name of the mapping it writes." },
+            { "id": "extend:mapping.train/--dry-run", "name": "--dry-run", "description": "Show what it would write." },
+            { "id": "extend:mapping.train/--force", "name": "--force", "description": "Write over a mapping that exists." }
+          ]
+        },
+        { "id": "extend:mapping.audit", "name": "audit <language>", "description": "Find unmapped syntax nodes in code." },
+        {
+          "id": "extend:mapping.refine",
+          "name": "refine <language>",
+          "description": "Add the unmapped syntax nodes found in code.",
+          "children": [
+            { "id": "extend:mapping.refine/--name", "name": "--name <name>", "description": "Name of the mapping it writes." },
+            { "id": "extend:mapping.refine/--dry-run", "name": "--dry-run", "description": "Show what it would write." }
+          ]
+        },
+        {
+          "id": "extend:mapping.fork",
+          "name": "fork <language>",
+          "description": "Copy a mapping to edit it.",
+          "children": [
+            { "id": "extend:mapping.fork/--name", "name": "--name <name>", "description": "Name of the copy." }
+          ]
+        },
+        { "id": "extend:mapping.lock", "name": "lock <name>", "description": "Lock an edited mapping." },
+        { "id": "extend:mapping.remove", "name": "remove <name>", "description": "Remove a mapping." },
+        { "id": "extend:mapping.verify", "name": "verify", "description": "Check mappings against their locks." },
+        { "id": "extend:mapping.check", "name": "check", "description": "Check a mapping is well formed." }
+      ]
+    },
+    {
+      "id": "extend:model",
+      "name": "model <subcommand>",
+      "description": "Local embedding models: anvesa-code, open models such as gte-modernbert-base, and your own.",
+      "children": [
+        { "id": "extend:model.list", "name": "list", "description": "Every model, installed or not." },
+        {
+          "id": "extend:model.use",
+          "name": "use [model]",
+          "description": "Pick the model this project uses (asks on a terminal).",
+          "children": [
+            { "id": "extend:model.use/--download", "name": "--download", "description": "Fetch it first." },
+            { "id": "extend:model.use/--yes", "name": "--yes, -y", "description": "Do not ask." }
+          ]
+        },
+        {
+          "id": "extend:model.install",
+          "name": "install <new-name>",
+          "description": "Bring your own model.",
+          "children": [
+            { "id": "extend:model.install/--from", "name": "--from <dir|file.onnx>", "description": "Install from a local folder or ONNX file." },
+            { "id": "extend:model.install/--download", "name": "--download", "description": "Fetch it." },
+            { "id": "extend:model.install/--pooling", "name": "--pooling mean|cls", "description": "How token vectors become one." },
+            { "id": "extend:model.install/--max-tokens", "name": "--max-tokens N", "description": "Longest input the model takes." },
+            { "id": "extend:model.install/--force", "name": "--force", "description": "Replace a model with that name." }
+          ]
+        },
+        { "id": "extend:model.verify", "name": "verify <model>", "description": "Check every file against its recorded checksum." },
+        { "id": "extend:model.doctor", "name": "doctor", "description": "Diagnose the models this project uses." }
+      ]
+    },
+
+    {
+      "id": "extend:redteam",
+      "name": "redteam <subcommand>",
+      "description": "The screen every card passes; .anvesa/redteam.json adds rules and sets what each trust level does.",
+      "children": [
+        { "id": "extend:redteam.list", "name": "list", "description": "The rules in force." },
+        { "id": "extend:redteam.verify", "name": "verify", "description": "Check the rules." },
+        { "id": "extend:redteam.scan", "name": "scan", "description": "Would this project's own text be quarantined?" }
+      ]
+    },
+
+    {
+      "id": "agent:mcp",
+      "name": "mcp <subcommand>",
+      "description": "MCP server.",
+      "children": [
+        { "id": "agent:mcp.serve", "name": "serve", "description": "Run as an MCP server on stdio, for the project." }
+      ]
+    },
+    {
+      "id": "agent:skill",
+      "name": "skill [status|install]",
+      "description": "The anvesa skill in an agent's skill folder.",
+      "children": [
+        { "id": "agent:skill.status", "name": "status", "description": "Where the skill is installed, and at which version (default)." },
+        {
+          "id": "agent:skill.install",
+          "name": "install",
+          "description": "Copy the skill into an agent's skills folder.",
+          "children": [
+            { "id": "agent:skill.install/--agent", "name": "--agent claude|opencode|codex", "description": "Which agent (default claude)." },
+            { "id": "agent:skill.install/--project", "name": "--project", "description": "Into the project (default)." },
+            { "id": "agent:skill.install/--user", "name": "--user", "description": "Into the user's folder." }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "agent:primer",
+      "name": "primer [topic]",
+      "description": "Token-frugal guidance on anvesa's architecture and concepts.",
+      "children": [
+        { "id": "agent:primer/--compact", "name": "--compact", "description": "Shorter guidance." },
+        { "id": "agent:primer/--format", "name": "--format <fmt>", "description": "Output format." }
+      ]
+    },
+    {
+      "id": "agent:telemetry",
+      "name": "telemetry [subcommand]",
+      "description": "Anonymous usage telemetry.",
+      "children": [
+        { "id": "agent:telemetry.status", "name": "status", "description": "Whether this run would send, and why (default)." },
+        { "id": "agent:telemetry.on", "name": "on", "description": "Turn it on (kept in ~/.anvesa/config.json)." },
+        { "id": "agent:telemetry.off", "name": "off", "description": "Turn it off." },
+        { "id": "agent:telemetry.quiet", "name": "quiet", "description": "Hide the line index, search and query print while it is on." },
+        { "id": "agent:telemetry.notice", "name": "notice", "description": "Show that line again." }
+      ]
+    },
+    { "id": "agent:issue", "name": "issue [title]", "description": "Raise a GitHub issue with sanitized diagnostics." },
+    { "id": "agent:version", "name": "version (--version, -v)", "description": "Print the version." }
+  ]
+}
