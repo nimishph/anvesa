@@ -1,4 +1,3 @@
-import { Database } from 'bun:sqlite';
 import { afterAll, afterEach, describe, expect, test } from 'bun:test';
 import {
   existsSync,
@@ -11,6 +10,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
+import { DatabaseSync as Database } from 'node:sqlite';
 import { InvalidArgumentError } from '@cntxt-labs/anvesa-core';
 import { type Embedder, inputFile } from '@cntxt-labs/anvesa-dense';
 import { storeMigrations, storeSchemaVersion } from '@cntxt-labs/anvesa-indexer';
@@ -46,6 +46,9 @@ afterEach(async () => {
 });
 afterAll(async () => {
   await Promise.all(runtimes.splice(0).map((runtime) => runtime.dispose()));
+  // Bun's node:sqlite keeps a database file open after close() once a statement was prepared on it
+  // (Node does not); on Windows that file cannot be deleted until the statement is collected.
+  Bun.gc(true);
   for (const root of roots.splice(0))
     rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 });
@@ -142,7 +145,7 @@ async function indexed(
 /** A database left at the first release's schema, so opening it has migrations to apply. */
 function firstReleaseIndex(path: string): void {
   mkdirSync(dirname(path), { recursive: true });
-  const raw = new Database(path, { create: true });
+  const raw = new Database(path);
   raw.exec('PRAGMA journal_mode = WAL');
   raw.exec(MIGRATIONS[0]?.sql ?? '');
   // Something to lose, as an index in use has: an empty one is not copied before an upgrade.
@@ -152,10 +155,11 @@ function firstReleaseIndex(path: string): void {
 }
 
 function schemaVersionOf(path: string): number {
-  // Not read-only: macOS's system SQLite (bun:sqlite's there) cannot open a WAL index read-only
+  // Not read-only: macOS's system SQLite (which Bun's driver used there) cannot open a WAL index read-only
   // once the store's SQLite has closed it cleanly and removed its -wal file. Nothing is written.
-  const raw = new Database(path, { readwrite: true });
-  const version = (raw.query('PRAGMA user_version').get() as { user_version: number }).user_version;
+  const raw = new Database(path);
+  const version = (raw.prepare('PRAGMA user_version').get() as { user_version: number })
+    .user_version;
   raw.close();
   return version;
 }
@@ -1150,11 +1154,11 @@ describe('symbol search in two stages', () => {
     expect(ranking?.cards).toBeGreaterThan(3);
     expect(ranking?.hubMs).toBeGreaterThanOrEqual(0);
     expect(events).toEqual([{ kind: 'index', hub: ranking as HubReport }]);
-    const db = new Database(join(r.root, '.anvesa', 'index.db'), { readonly: true });
+    const db = new Database(join(r.root, '.anvesa', 'index.db'), { readOnly: true });
     try {
       const count = (table: string) =>
         (
-          db.query(`SELECT count(*) AS n FROM ${table} WHERE channel = 'symbols'`).get() as {
+          db.prepare(`SELECT count(*) AS n FROM ${table} WHERE channel = 'symbols'`).get() as {
             n: number;
           }
         ).n;
