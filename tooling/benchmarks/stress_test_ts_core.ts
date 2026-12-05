@@ -15,11 +15,7 @@ import {
 } from '../../dense/src/index.ts';
 import { MEMORY_DATABASE, StoreDatabase } from '../../indexer/src/store/database.ts';
 import { SqliteVectorStore } from '../../indexer/src/store/sqlite-vector-store.ts';
-import {
-  isRustSyntaxAvailable,
-  parseFilesBatch,
-  setRustSyntaxEnabled,
-} from '../../syntax/src/index.ts';
+import { isRustSyntaxAvailable, parseFilesBatch } from '../../syntax/src/index.ts';
 
 const print = (msg = '') => process.stdout.write(`${msg}\n`);
 
@@ -266,15 +262,7 @@ def process_stream(events: list) -> int:
     source: i % 2 === 0 ? tsCode : pyCode,
   }));
 
-  // A. Core compiled to TS
-  setRustSyntaxEnabled(false);
-  const tAstTsStart = performance.now();
-  const tsOutlines = parseFilesBatch(fileBatch);
-  const astTsTime = performance.now() - tAstTsStart;
-  const tsSymbolsCount = tsOutlines.reduce((acc, o) => acc + o.symbols.length, 0);
-
-  // B. Core as Native (Rayon parallel AST parsing)
-  setRustSyntaxEnabled(true);
+  // Native only: there is no TypeScript parser to compare against.
   const tAstNatStart = performance.now();
   const natOutlines = parseFilesBatch(fileBatch);
   const astNatTime = performance.now() - tAstNatStart;
@@ -282,13 +270,7 @@ def process_stream(events: list) -> int:
 
   print(`  • 500 Source Files AST Extraction:`);
   print(
-    `    Core as TS:     ${astTsTime.toFixed(2)} ms (${(numFiles / (astTsTime / 1000)).toFixed(0)} files/sec, ${(astTsTime / numFiles).toFixed(3)} ms/file, ${tsSymbolsCount} symbols)`,
-  );
-  print(
-    `    Core as Native: ${astNatTime.toFixed(2)} ms (${(numFiles / (astNatTime / 1000)).toFixed(0)} files/sec, ${(astNatTime / numFiles).toFixed(3)} ms/file, ${natSymbolsCount} symbols)`,
-  );
-  print(
-    `    Parallel Speedup: ${(astTsTime / astNatTime).toFixed(1)}x faster via native Rayon engine`,
+    `    Native: ${astNatTime.toFixed(2)} ms (${(numFiles / (astNatTime / 1000)).toFixed(0)} files/sec, ${(astNatTime / numFiles).toFixed(3)} ms/file, ${natSymbolsCount} symbols)`,
   );
 
   // ==========================================================================

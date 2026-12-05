@@ -1,17 +1,16 @@
 import { describe, expect, test } from 'bun:test';
 import { dirname, join } from 'node:path';
+import { NativeSyntaxMissingError } from './errors.ts';
 import {
   extractFileOutline,
   isRustSyntaxAvailable,
   loadRustSyntax,
   parseFilesBatch,
   rustSyntaxBindingCandidates,
-  setRustSyntaxEnabled,
 } from './rust-bridge.ts';
 
 // The native binding is built by `cargo build -p anvesa-napi` and is not checked in, so a checkout
 // without it (CI, a fresh clone) skips the tests that need it rather than failing on its absence.
-// The pure-TS fallback tests below run either way.
 const nativeTest = test.skipIf(loadRustSyntax() === null);
 
 describe('Rust Native Tree-Sitter Syntax Bridge (anv-gjm)', () => {
@@ -175,11 +174,8 @@ class DataProcessor:
     expect(outline.hasSyntaxErrors).toBe(true);
   });
 
-  test('TS wrapper extractFileOutline and parseFilesBatch function seamlessly in pure TS mode', () => {
-    try {
-      // Test native first
-      setRustSyntaxEnabled(true);
-      const code = `
+  nativeTest('extractFileOutline and parseFilesBatch parse natively', () => {
+    const code = `
 import { Foo } from './foo';
 export function calculate(val: number): number {
   return val * 2;
@@ -190,28 +186,28 @@ export class Calculator {
   }
 }
 `;
-      const nativeOutline = extractFileOutline('calc.ts', 'typescript', code);
-      expect(nativeOutline.symbols.map((s) => s.name)).toContain('calculate');
-      expect(nativeOutline.symbols.map((s) => s.name)).toContain('Calculator');
+    const outline = extractFileOutline('calc.ts', 'typescript', code);
+    const names = outline.symbols.map((s) => s.name);
+    expect(names).toContain('calculate');
+    expect(names).toContain('Calculator');
+    expect(outline.imports[0]?.specifier).toBe('./foo');
 
-      // Test pure TS mode (core compiled to TS)
-      setRustSyntaxEnabled(false);
-      const tsOutline = extractFileOutline('calc.ts', 'typescript', code);
-      expect(tsOutline.symbols.map((s) => s.name)).toContain('calculate');
-      expect(tsOutline.symbols.map((s) => s.name)).toContain('Calculator');
-      expect(tsOutline.symbols.map((s) => s.name)).toContain('compute');
-      expect(tsOutline.imports[0]?.specifier).toBe('./foo');
+    const batch = parseFilesBatch([
+      { path: 'a.ts', language: 'typescript', source: 'export function hello() {}' },
+      { path: 'b.py', language: 'python', source: 'def greet():\n    pass' },
+    ]);
+    expect(batch.map((o) => o.symbols[0]?.name)).toEqual(['hello', 'greet']);
+  });
 
-      // Test batch parsing in pure TS mode
-      const batch = parseFilesBatch([
-        { path: 'a.ts', language: 'typescript', source: 'export function hello() {}' },
-        { path: 'b.py', language: 'python', source: 'def greet():\n    pass' },
-      ]);
-      expect(batch.length).toBe(2);
-      expect(batch[0]?.symbols[0]?.name).toBe('hello');
-      expect(batch[1]?.symbols[0]?.name).toBe('greet');
+  test('without the addon, outlining says how to build it instead of parsing another way', () => {
+    const before = process.env.ANVESA_DISABLE_NATIVE;
+    process.env.ANVESA_DISABLE_NATIVE = '1';
+    try {
+      expect(() => extractFileOutline('a.ts', 'typescript', '')).toThrow(NativeSyntaxMissingError);
+      expect(() => parseFilesBatch([])).toThrow(NativeSyntaxMissingError);
     } finally {
-      setRustSyntaxEnabled(true);
+      if (before === undefined) delete process.env.ANVESA_DISABLE_NATIVE;
+      else process.env.ANVESA_DISABLE_NATIVE = before;
     }
   });
 });
