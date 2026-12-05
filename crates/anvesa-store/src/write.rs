@@ -233,6 +233,197 @@ pub fn write_file(conn: &Connection, file: &FileWrite) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// An edge between two symbols or files, found in one source file. `lines` is JSON text.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EdgeWrite {
+    pub from: String,
+    pub to: String,
+    pub kind: String,
+    pub confidence: String,
+    pub lines: Option<String>,
+}
+
+/// Replace the edges found in `source_path` with `edges`, numbered in order.
+pub fn write_edges(
+    conn: &Connection,
+    source_path: &str,
+    edges: &[EdgeWrite],
+) -> rusqlite::Result<()> {
+    conn.prepare_cached("DELETE FROM edges WHERE source_path = ?")?
+        .execute([source_path])?;
+    let mut insert = conn.prepare_cached(
+        "INSERT INTO edges (source_path, seq, from_ref, to_ref, kind, confidence, lines)
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
+    )?;
+    for (seq, edge) in edges.iter().enumerate() {
+        insert.execute(params![
+            source_path,
+            seq as i64,
+            edge.from,
+            edge.to,
+            edge.kind,
+            edge.confidence,
+            edge.lines,
+        ])?;
+    }
+    Ok(())
+}
+
+/// A record of a corpus. `attrs` is JSON text.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CorpusRecordWrite {
+    pub corpus: String,
+    pub id: String,
+    pub path: String,
+    pub attrs: String,
+    pub text: Option<String>,
+}
+
+/// Insert or update each record, keyed by corpus and id.
+pub fn write_corpus_records(
+    conn: &Connection,
+    records: &[CorpusRecordWrite],
+) -> rusqlite::Result<()> {
+    let mut upsert = conn.prepare_cached(
+        "INSERT INTO corpus_records (corpus, id, path, attrs, text)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(corpus, id) DO UPDATE SET
+           path = excluded.path,
+           attrs = excluded.attrs,
+           text = excluded.text",
+    )?;
+    for record in records {
+        upsert.execute(params![
+            record.corpus,
+            record.id,
+            record.path,
+            record.attrs,
+            record.text,
+        ])?;
+    }
+    Ok(())
+}
+
+/// One card of a source: its id, the group it collapses into, and the card as JSON text.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardWrite {
+    pub id: String,
+    pub group: String,
+    pub card: String,
+}
+
+/// A source file's cards for one channel and model. The vectors travel apart, as bytes: card `i`'s
+/// vector is `dims` floats starting at `i * dims`. `new_dims` is set when this write is the first
+/// to fix the channel and model's dimensions. Each quarantine entry is JSON text.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceWrite {
+    pub channel: String,
+    pub path: String,
+    pub model: String,
+    pub content_hash: String,
+    pub transformer_version: String,
+    pub dims: usize,
+    pub new_dims: Option<i64>,
+    #[serde(default)]
+    pub cards: Vec<CardWrite>,
+    #[serde(default)]
+    pub quarantined: Vec<String>,
+}
+
+/// What is wrong with a source write before anything is written.
+#[derive(Debug, thiserror::Error)]
+pub enum SourceWriteError {
+    #[error("{cards} cards of {dims} dimensions need {expected} bytes of vectors, not {actual}")]
+    VectorBytes {
+        cards: usize,
+        dims: usize,
+        expected: usize,
+        actual: usize,
+    },
+    #[error(transparent)]
+    Sqlite(#[from] rusqlite::Error),
+}
+
+/// Replace the cards of `source.path` in `source.channel` with `source.cards` and `vectors` (each
+/// vector already normalised, as raw floats in this machine's byte order).
+pub fn write_source(
+    conn: &Connection,
+    source: &SourceWrite,
+    vectors: &[u8],
+) -> Result<(), SourceWriteError> {
+    let width = source.dims * std::mem::size_of::<f32>();
+    let expected = source.cards.len() * width;
+    if vectors.len() != expected {
+        return Err(SourceWriteError::VectorBytes {
+            cards: source.cards.len(),
+            dims: source.dims,
+            expected,
+            actual: vectors.len(),
+        });
+    }
+    conn.prepare_cached("DELETE FROM vector_sources WHERE channel = ? AND path = ?")?
+        .execute(params![source.channel, source.path])?;
+    conn.prepare_cached(
+        "INSERT INTO vector_sources
+           (channel, path, model, content_hash, transformer_version, cards, quarantined)
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
+    )?
+    .execute(params![
+        source.channel,
+        source.path,
+        source.model,
+        source.content_hash,
+        source.transformer_version,
+        source.cards.len() as i64,
+        source.quarantined.len() as i64,
+    ])?;
+    if let Some(dims) = source.new_dims {
+        conn.prepare_cached("INSERT INTO vector_dims (channel, model, dims) VALUES (?, ?, ?)")?
+            .execute(params![source.channel, source.model, dims])?;
+    }
+    let mut insert_card = conn.prepare_cached(
+        "INSERT INTO cards (channel, id, path, model, group_key, card) VALUES (?, ?, ?, ?, ?, ?)",
+    )?;
+    let mut insert_vector = conn.prepare_cached(
+        "INSERT INTO card_vectors (channel, id, model, group_key, dims, vector)
+         VALUES (?, ?, ?, ?, ?, ?)",
+    )?;
+    let mut insert_raw = conn.prepare_cached(
+        "INSERT OR REPLACE INTO card_vectors_raw (channel, id, vector) VALUES (?, ?, ?)",
+    )?;
+    for (at, card) in source.cards.iter().enumerate() {
+        let blob = &vectors[at * width..(at + 1) * width];
+        insert_card.execute(params![
+            source.channel,
+            card.id,
+            source.path,
+            source.model,
+            card.group,
+            card.card,
+        ])?;
+        insert_vector.execute(params![
+            source.channel,
+            card.id,
+            source.model,
+            card.group,
+            source.dims as i64,
+            blob,
+        ])?;
+        insert_raw.execute(params![source.channel, card.id, blob])?;
+    }
+    let mut insert_quarantine = conn.prepare_cached(
+        "INSERT INTO card_quarantine (channel, path, seq, entry) VALUES (?, ?, ?, ?)",
+    )?;
+    for (seq, entry) in source.quarantined.iter().enumerate() {
+        insert_quarantine.execute(params![source.channel, source.path, seq as i64, entry])?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -339,5 +530,99 @@ mod tests {
         write_file(conn, &file("src/a.ts")).unwrap();
         assert!(clear_file(conn, "src/a.ts").unwrap());
         assert_eq!(count(conn, "symbols"), 0);
+    }
+
+    #[test]
+    fn edges_are_replaced_per_source() {
+        let db = open();
+        let conn = db.connection();
+        write_file(conn, &file("src/a.ts")).unwrap();
+        let edge = |to: &str| EdgeWrite {
+            from: "src/a.ts#a".into(),
+            to: to.into(),
+            kind: "calls".into(),
+            confidence: "exact".into(),
+            lines: Some("[2]".into()),
+        };
+        write_edges(conn, "src/a.ts", &[edge("x"), edge("y")]).unwrap();
+        write_edges(conn, "src/a.ts", &[edge("z")]).unwrap();
+        assert_eq!(count(conn, "edges"), 1);
+    }
+
+    #[test]
+    fn corpus_records_upsert_by_corpus_and_id() {
+        let db = open();
+        let conn = db.connection();
+        write_file(conn, &file("README.md")).unwrap();
+        let record = |text: &str| CorpusRecordWrite {
+            corpus: "docs".into(),
+            id: "1".into(),
+            path: "README.md".into(),
+            attrs: "{}".into(),
+            text: Some(text.into()),
+        };
+        write_corpus_records(conn, &[record("one")]).unwrap();
+        write_corpus_records(conn, &[record("two")]).unwrap();
+        let text: String = conn
+            .query_row("SELECT text FROM corpus_records", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!((count(conn, "corpus_records"), text.as_str()), (1, "two"));
+    }
+
+    fn source(cards: usize) -> SourceWrite {
+        SourceWrite {
+            channel: "code".into(),
+            path: "src/a.ts".into(),
+            model: "m".into(),
+            content_hash: "h".into(),
+            transformer_version: "1".into(),
+            dims: 2,
+            new_dims: Some(2),
+            cards: (0..cards)
+                .map(|i| CardWrite {
+                    id: format!("c{i}"),
+                    group: format!("g{i}"),
+                    card: "{}".into(),
+                })
+                .collect(),
+            quarantined: vec!["{\"reason\":\"x\"}".into()],
+        }
+    }
+
+    #[test]
+    fn a_source_stores_each_vector_byte_for_byte() {
+        let db = open();
+        let conn = db.connection();
+        let floats: [f32; 4] = [0.6, 0.8, 1.0, 0.0];
+        let bytes: Vec<u8> = floats.iter().flat_map(|f| f.to_ne_bytes()).collect();
+        write_source(conn, &source(2), &bytes).unwrap();
+        let blob: Vec<u8> = conn
+            .query_row(
+                "SELECT vector FROM card_vectors WHERE id = 'c1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(blob, bytes[8..16]);
+        assert_eq!(count(conn, "cards"), 2);
+        assert_eq!(count(conn, "card_vectors_raw"), 2);
+        assert_eq!(count(conn, "card_quarantine"), 1);
+        assert_eq!(count(conn, "vector_dims"), 1);
+    }
+
+    #[test]
+    fn a_source_refuses_vectors_of_the_wrong_length() {
+        let db = open();
+        let conn = db.connection();
+        let failure = write_source(conn, &source(2), &[0u8; 12]).unwrap_err();
+        assert!(matches!(
+            failure,
+            SourceWriteError::VectorBytes {
+                expected: 16,
+                actual: 12,
+                ..
+            }
+        ));
+        assert_eq!(count(conn, "vector_sources"), 0);
     }
 }

@@ -122,6 +122,41 @@ export interface FileWrite {
   readonly wexpr: { readonly formatVersion: number; readonly text: string } | null;
 }
 
+/** An edge as `write_edges` takes it: `lines` already JSON text. */
+export interface EdgeWrite {
+  readonly from: string;
+  readonly to: string;
+  readonly kind: string;
+  readonly confidence: string;
+  readonly lines: string | null;
+}
+
+/** A corpus record as `write_corpus_records` takes it: `attrs` already JSON text. */
+export interface CorpusRecordWrite {
+  readonly corpus: string;
+  readonly id: string;
+  readonly path: string;
+  readonly attrs: string;
+  readonly text: string | null;
+}
+
+/**
+ * A source's cards as `write_source` takes them, without the vectors, which travel as bytes: card
+ * `i`'s vector is `dims` floats from `i * dims`. `newDims` is set when this write fixes the
+ * channel and model's dimensions. Each card and quarantine entry is JSON text.
+ */
+export interface SourceWrite {
+  readonly channel: string;
+  readonly path: string;
+  readonly model: string;
+  readonly contentHash: string;
+  readonly transformerVersion: string;
+  readonly dims: number;
+  readonly newDims: number | null;
+  readonly cards: readonly { readonly id: string; readonly group: string; readonly card: string }[];
+  readonly quarantined: readonly string[];
+}
+
 interface NativeConnection {
   readonly backup: NativeBackup | null;
   readonly schemaVersion: number;
@@ -134,6 +169,9 @@ interface NativeConnection {
   values(sql: string, params: readonly SQLQueryBindings[]): NativeRows;
   writeFile(file: string): void;
   clearFile(path: string): boolean;
+  writeEdges(sourcePath: string, edges: string): void;
+  writeCorpusRecords(records: string): void;
+  writeSource(source: string, vectors: Uint8Array): void;
   close(): void;
 }
 
@@ -378,6 +416,21 @@ export class Database {
   /** Remove everything held for `path`, indexed or quarantined; says whether anything was. */
   clearFile(path: string): boolean {
     return call(() => this.#connection.clearFile(path));
+  }
+
+  /** Replace the edges found in `sourcePath`, in one call into Rust. Run it inside a transaction. */
+  writeEdges(sourcePath: string, edges: readonly EdgeWrite[]): void {
+    call(() => this.#connection.writeEdges(sourcePath, JSON.stringify(edges)));
+  }
+
+  /** Insert or update corpus records, keyed by corpus and id, in one call into Rust. */
+  writeCorpusRecords(records: readonly CorpusRecordWrite[]): void {
+    call(() => this.#connection.writeCorpusRecords(JSON.stringify(records)));
+  }
+
+  /** Replace a source's cards and their vectors in one call into Rust. Run it inside a transaction. */
+  writeSource(source: SourceWrite, vectors: Uint8Array): void {
+    call(() => this.#connection.writeSource(JSON.stringify(source), vectors));
   }
 
   prepare(sql: string): Statement {

@@ -613,24 +613,18 @@ export class SqliteIndexStore implements IndexStore {
   }
 
   async replaceEdges(sourcePath: string, edges: readonly EdgeRecord[]): Promise<void> {
-    this.#database.transaction('store edges', (db) => {
-      statement(db, 'DELETE FROM edges WHERE source_path = ?').run(sourcePath);
-      const insert = statement(
-        db,
-        'INSERT INTO edges (source_path, seq, from_ref, to_ref, kind, confidence, lines) VALUES (?, ?, ?, ?, ?, ?, ?)',
-      );
-      edges.forEach((edge, seq) => {
-        insert.run(
-          sourcePath,
-          seq,
-          edge.from,
-          edge.to,
-          edge.kind,
-          edge.confidence ?? 'exact',
-          edge.lines ? JSON.stringify(edge.lines) : null,
-        );
-      });
-    });
+    this.#database.transaction('store edges', (db) =>
+      db.writeEdges(
+        sourcePath,
+        edges.map((edge) => ({
+          from: edge.from,
+          to: edge.to,
+          kind: edge.kind,
+          confidence: edge.confidence ?? 'exact',
+          lines: edge.lines ? JSON.stringify(edge.lines) : null,
+        })),
+      ),
+    );
   }
 
   async findEdges(query: EdgeQuery = {}): Promise<Page<EdgeRecord>> {
@@ -673,23 +667,17 @@ export class SqliteIndexStore implements IndexStore {
 
   async putCorpusRecords(records: readonly StoredCorpusRecord[]): Promise<void> {
     if (records.length === 0) return;
-    return this.#database.guard('write corpus records', (db) => {
-      const stmt = db.prepare(`
-        INSERT INTO corpus_records (corpus, id, path, attrs, text)
-        VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT(corpus, id) DO UPDATE SET
-          path = excluded.path,
-          attrs = excluded.attrs,
-          text = excluded.text
-      `);
-      try {
-        for (const r of records) {
-          stmt.run(r.corpus, r.id, r.path, JSON.stringify(r.attrs), r.text ?? null);
-        }
-      } finally {
-        stmt.finalize();
-      }
-    });
+    return this.#database.guard('write corpus records', (db) =>
+      db.writeCorpusRecords(
+        records.map((r) => ({
+          corpus: r.corpus,
+          id: r.id,
+          path: r.path,
+          attrs: JSON.stringify(r.attrs),
+          text: r.text ?? null,
+        })),
+      ),
+    );
   }
 
   async findCorpusRecords(query: CorpusQuery = {}): Promise<Page<StoredCorpusRecord>> {

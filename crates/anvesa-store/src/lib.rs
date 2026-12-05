@@ -16,6 +16,7 @@ pub use reader::IndexReader;
 pub use scan::{open_for_scan, scan_vectors, Connection, ScanError, ScanHit, ScanOptions};
 pub use schema::{Migration, MIGRATIONS, SCHEMA_VERSION};
 pub use write::{
-    clear_file, write_file, CallWrite, ExportWrite, FileWrite, ImportWrite, SymbolWrite,
-    TypeBindingWrite, WexprWrite,
+    clear_file, write_corpus_records, write_edges, write_file, write_source, CallWrite, CardWrite,
+    CorpusRecordWrite, EdgeWrite, ExportWrite, FileWrite, ImportWrite, SourceWrite,
+    SourceWriteError, SymbolWrite, TypeBindingWrite, WexprWrite,
 };
