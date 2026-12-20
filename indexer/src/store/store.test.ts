@@ -22,7 +22,7 @@ import {
 } from './database.ts';
 import { indexStoreContract } from './index-store-contract.ts';
 import { MemoryIndexStore } from './memory-index-store.ts';
-import { MIGRATIONS, SCHEMA_VERSION } from './schema.ts';
+import { storeMigrations, storeSchemaVersion } from './native.ts';
 import { SqliteIndexStore } from './sqlite-index-store.ts';
 import { SqliteVectorStore } from './sqlite-vector-store.ts';
 import type { IndexedFile } from './types.ts';
@@ -53,7 +53,9 @@ const dbPath = () => join(makeTree({}), '.anvesa', 'index.db');
 
 /** These modules as import paths, so another process can load the same code this one is testing. */
 const STORE_MODULE_URL = fileURLToPath(new URL('./database.ts', import.meta.url));
-const SCHEMA_MODULE_URL = fileURLToPath(new URL('./schema.ts', import.meta.url));
+const SCHEMA_MODULE_URL = fileURLToPath(new URL('./native.ts', import.meta.url));
+const MIGRATIONS = storeMigrations();
+const SCHEMA_VERSION = storeSchemaVersion();
 
 /** Hold the write lock, say so on stdout, and keep it for `holdMs`. */
 const HOLDS_THE_WRITE_LOCK = `
@@ -72,7 +74,8 @@ db.close();
 const UPGRADES_THE_INDEX = `
 import { Database } from 'bun:sqlite';
 const [schemaUrl, target, holdMs] = process.argv.slice(2);
-const { MIGRATIONS } = await import(schemaUrl);
+const { storeMigrations } = await import(schemaUrl);
+const MIGRATIONS = storeMigrations();
 const db = new Database(target);
 db.exec('PRAGMA busy_timeout = 0');
 db.exec('BEGIN IMMEDIATE');
@@ -191,7 +194,9 @@ function olderSchemaIndex(journal: 'wal' | 'delete' = 'wal'): string {
 
 /** The schema version a file on disk is at, read without opening it as an index. */
 function schemaVersionOf(path: string): number {
-  const raw = new Database(path, { readonly: true });
+  // Not read-only: macOS's system SQLite (bun:sqlite's there) cannot open a WAL index read-only
+  // once the store's SQLite has closed it cleanly and removed its -wal file. Nothing is written.
+  const raw = new Database(path, { readwrite: true });
   const version = (raw.query('PRAGMA user_version').get() as { user_version: number }).user_version;
   raw.close();
   return version;
@@ -950,6 +955,63 @@ describe('prepared statements', () => {
     database.guard('prepare', (db) => {
       expect(statement(db, 'SELECT 1')).toBe(statement(db, 'SELECT 1'));
     });
+    database.close();
+  });
+
+  // Many batches by rows (256 each) and, with 4 KB blobs, by bytes (1 MB each).
+  const MANY = `WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < ? - 1)
+                SELECT i, CAST(printf('%08d', i) AS BLOB) AS tag, zeroblob(?) AS pad FROM n`;
+
+  test.each([
+    [3000, 0],
+    [2500, 4096],
+  ])('forEach hands over all %i rows, in order, blobs intact', (count, pad) => {
+    const database = StoreDatabase.open(MEMORY_DATABASE);
+    database.guard('scan', (db) => {
+      const seen: string[] = [];
+      statement(db, MANY).forEach([count, pad], (found) => {
+        const row = found as { i: number; tag: Uint8Array; pad: Uint8Array };
+        expect(row.pad.byteLength).toBe(pad);
+        seen.push(`${row.i}:${new TextDecoder().decode(row.tag)}`);
+      });
+      expect(seen).toEqual(
+        Array.from({ length: count }, (_, i) => `${i}:${String(i).padStart(8, '0')}`),
+      );
+    });
+    database.close();
+  });
+
+  test('forEach stops at what the visitor throws, and the connection stays usable', () => {
+    const database = StoreDatabase.open(MEMORY_DATABASE);
+    database.guard('scan', (db) => {
+      const thrown = new OperationAbortedError('enough');
+      let visited = 0;
+      // An endless result: only reading it a batch at a time can stop.
+      const endless = `WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n)
+                       SELECT i FROM n`;
+      expect(() =>
+        statement(db, endless).forEach([], () => {
+          visited += 1;
+          if (visited === 1500) throw thrown;
+        }),
+      ).toThrow(thrown);
+      expect(visited).toBe(1500);
+      expect(statement(db, 'SELECT 1 AS n').get()).toEqual({ n: 1 });
+    });
+    database.close();
+  });
+
+  test('a visitor may query the same connection, but not close it', () => {
+    const database = StoreDatabase.open(MEMORY_DATABASE);
+    const db = database.connection('scan');
+    let visited = 0;
+    statement(db, 'SELECT 1 AS n UNION ALL SELECT 2').forEach([], () => {
+      visited += 1;
+      expect(statement(db, 'SELECT 3 AS n').get()).toEqual({ n: 3 });
+      expect(() => db.close()).toThrow('while its rows are being read');
+    });
+    expect(visited).toBe(2);
+    expect(db.isClosed).toBe(false);
     database.close();
   });
 
