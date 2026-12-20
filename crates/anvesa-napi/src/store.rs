@@ -13,10 +13,12 @@ use anvesa_store::{
     SCHEMA_VERSION,
 };
 use napi::bindgen_prelude::{Uint32Array, Uint8Array};
-use napi::{JsUnknown, Status, ValueType};
+use napi::{Env, JsFunction, JsTypedArray, JsUnknown, Status, TypedArrayType, ValueType};
 use napi_derive::napi;
 use rusqlite::types::{Value, ValueRef};
+use rusqlite::{Row, Statement};
 use serde_json::{json, Map, Value as Json};
+use std::cell::{Ref, RefCell};
 
 fn thrown(body: Json) -> napi::Error {
     napi::Error::new(Status::GenericFailure, body.to_string())
@@ -194,6 +196,136 @@ fn write_value(
     Ok(())
 }
 
+/// The most rows, and about the most bytes, `each` hands over at once. A scan holds one batch, so
+/// its memory does not grow with the index.
+const BATCH_ROWS: u32 = 256;
+const BATCH_BYTES: usize = 1024 * 1024;
+
+/// Rows being encoded into a `NapiRows`.
+struct Encoded {
+    json: String,
+    blobs: Vec<u8>,
+    spans: Vec<u32>,
+    count: u32,
+}
+
+impl Encoded {
+    fn new() -> Self {
+        Encoded {
+            json: String::from("["),
+            blobs: Vec::new(),
+            spans: Vec::new(),
+            count: 0,
+        }
+    }
+
+    fn push(&mut self, row: &Row<'_>, keys: &[String], shape: Shape) -> napi::Result<()> {
+        if self.count > 0 {
+            self.json.push(',');
+        }
+        self.json
+            .push(if shape == Shape::Objects { '{' } else { '[' });
+        for (index, key) in keys.iter().enumerate() {
+            if index > 0 {
+                self.json.push(',');
+            }
+            if shape == Shape::Objects {
+                self.json.push_str(key);
+                self.json.push(':');
+            }
+            let value = row
+                .get_ref(index)
+                .map_err(|failure| sqlite_failure(&failure))?;
+            write_value(
+                &mut self.json,
+                value,
+                self.count,
+                index as u32,
+                &mut self.blobs,
+                &mut self.spans,
+            )?;
+        }
+        self.json
+            .push(if shape == Shape::Objects { '}' } else { ']' });
+        self.count += 1;
+        Ok(())
+    }
+
+    fn is_full(&self) -> bool {
+        self.count >= BATCH_ROWS || self.json.len() + self.blobs.len() >= BATCH_BYTES
+    }
+
+    fn finish(mut self, columns: &[String]) -> NapiRows {
+        self.json.push(']');
+        let any = !self.spans.is_empty();
+        NapiRows {
+            json: self.json,
+            columns: columns.to_vec(),
+            blobs: any.then(|| Uint8Array::new(self.blobs)),
+            spans: any.then(|| Uint32Array::new(self.spans)),
+        }
+    }
+}
+
+/// A statement's column names, and each as a JSON string, written once and copied into every row.
+fn column_names(statement: &Statement<'_>) -> (Vec<String>, Vec<String>) {
+    let columns: Vec<String> = statement
+        .column_names()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let keys = columns
+        .iter()
+        .map(|name| serde_json::to_string(name).unwrap_or_else(|_| "\"\"".to_string()))
+        .collect();
+    (columns, keys)
+}
+
+/// `bytes` as a typed array of `length` elements in memory the JavaScript engine owns. A batch
+/// made this way is collected like any other value; one that borrows Rust's memory is only let go
+/// by a finalizer, which does not run while a scan is still going.
+fn owned_array(
+    env: &Env,
+    bytes: &[u8],
+    kind: TypedArrayType,
+    length: usize,
+) -> napi::Result<JsTypedArray> {
+    let mut buffer = env.create_arraybuffer(bytes.len())?;
+    buffer.copy_from_slice(bytes);
+    buffer.into_raw().into_typedarray(kind, length, 0)
+}
+
+/// Hand one batch, shaped as a `NapiRows`, to `visit`, which answers whether to go on. The batch
+/// gets a handle scope of its own, so it can be collected before the scan ends.
+fn deliver(
+    env: &Env,
+    visit: &JsFunction,
+    mut batch: Encoded,
+    columns: &[String],
+) -> napi::Result<bool> {
+    batch.json.push(']');
+    env.run_in_scope(|| {
+        let mut rows = env.create_object()?;
+        rows.set_named_property("json", env.create_string(&batch.json)?)?;
+        let mut names = env.create_array_with_length(columns.len())?;
+        for (index, name) in columns.iter().enumerate() {
+            names.set_element(index as u32, env.create_string(name)?)?;
+        }
+        rows.set_named_property("columns", names)?;
+        if !batch.spans.is_empty() {
+            let blobs = owned_array(env, &batch.blobs, TypedArrayType::Uint8, batch.blobs.len())?;
+            rows.set_named_property("blobs", blobs)?;
+            let numbers: Vec<u8> = batch.spans.iter().flat_map(|n| n.to_ne_bytes()).collect();
+            let spans = owned_array(env, &numbers, TypedArrayType::Uint32, batch.spans.len())?;
+            rows.set_named_property("spans", spans)?;
+        }
+        visit
+            .call(None, &[rows.into_unknown()])?
+            .coerce_to_bool()?
+            .get_value()
+    })
+}
+
 /// The result of a statement that writes.
 #[napi(object)]
 pub struct NapiRunResult {
@@ -244,7 +376,8 @@ pub fn store_schema_version() -> u32 {
 /// One open index database.
 #[napi]
 pub struct NativeStoreDatabase {
-    inner: Option<StoreDatabase>,
+    /// Borrowed while a statement runs, so `close` from inside `each` is refused, not obeyed.
+    inner: RefCell<Option<StoreDatabase>>,
 }
 
 #[napi]
@@ -266,12 +399,12 @@ impl NativeStoreDatabase {
         )
         .map_err(database_failure)?;
         Ok(Self {
-            inner: Some(database),
+            inner: RefCell::new(Some(database)),
         })
     }
 
-    fn database(&self) -> napi::Result<&StoreDatabase> {
-        self.inner.as_ref().ok_or_else(closed)
+    fn database(&self) -> napi::Result<Ref<'_, StoreDatabase>> {
+        Ref::filter_map(self.inner.borrow(), Option::as_ref).map_err(|_| closed())
     }
 
     /// The copy taken before this open changed the index, if it took one.
@@ -301,7 +434,7 @@ impl NativeStoreDatabase {
 
     #[napi(getter)]
     pub fn is_closed(&self) -> bool {
-        self.inner.is_none()
+        self.inner.borrow().is_none()
     }
 
     /// Run every statement in `sql`, binding nothing and discarding any rows.
@@ -314,7 +447,8 @@ impl NativeStoreDatabase {
     #[napi]
     pub fn run(&self, sql: String, params: Vec<JsUnknown>) -> napi::Result<NapiRunResult> {
         let values = bindables(params)?;
-        let conn = self.database()?.connection();
+        let database = self.database()?;
+        let conn = database.connection();
         let ran = (|| -> rusqlite::Result<()> {
             let mut statement = conn.prepare_cached(&sql)?;
             let mut rows = statement.query(rusqlite::params_from_iter(values.iter()))?;
@@ -349,6 +483,43 @@ impl NativeStoreDatabase {
         self.rows(&sql, &values, Shape::Arrays, None)
     }
 
+    /// Every row of `sql` with `params`, as objects keyed by column name, handed to `visit` a
+    /// batch at a time until the rows run out or it answers `false`. `visit` must not throw, and
+    /// may run other statements on this connection.
+    #[napi]
+    pub fn each(
+        &self,
+        env: Env,
+        sql: String,
+        params: Vec<JsUnknown>,
+        visit: JsFunction,
+    ) -> napi::Result<()> {
+        let values = bindables(params)?;
+        let database = self.database()?;
+        let mut statement = database
+            .connection()
+            .prepare_cached(&sql)
+            .map_err(|failure| sqlite_failure(&failure))?;
+        let (columns, keys) = column_names(&statement);
+        let mut rows = statement
+            .query(rusqlite::params_from_iter(values.iter()))
+            .map_err(|failure| sqlite_failure(&failure))?;
+        let mut batch = Encoded::new();
+        while let Some(row) = rows.next().map_err(|failure| sqlite_failure(&failure))? {
+            batch.push(row, &keys, Shape::Objects)?;
+            if batch.is_full() {
+                let full = std::mem::replace(&mut batch, Encoded::new());
+                if !deliver(&env, &visit, full, &columns)? {
+                    return Ok(());
+                }
+            }
+        }
+        if batch.count > 0 {
+            deliver(&env, &visit, batch, &columns)?;
+        }
+        Ok(())
+    }
+
     fn rows(
         &self,
         sql: &str,
@@ -356,72 +527,36 @@ impl NativeStoreDatabase {
         shape: Shape,
         limit: Option<usize>,
     ) -> napi::Result<NapiRows> {
-        let conn = self.database()?.connection();
-        let mut statement = conn
+        let database = self.database()?;
+        let mut statement = database
+            .connection()
             .prepare_cached(sql)
             .map_err(|failure| sqlite_failure(&failure))?;
-        let columns: Vec<String> = statement
-            .column_names()
-            .into_iter()
-            .map(str::to_string)
-            .collect();
-        // Each name as a JSON string, written once and copied into every row.
-        let keys: Vec<String> = columns
-            .iter()
-            .map(|name| serde_json::to_string(name).unwrap_or_else(|_| "\"\"".to_string()))
-            .collect();
+        let (columns, keys) = column_names(&statement);
         let mut rows = statement
             .query(rusqlite::params_from_iter(values.iter()))
             .map_err(|failure| sqlite_failure(&failure))?;
-        let mut json = String::from("[");
-        let mut blobs = Vec::new();
-        let mut spans = Vec::new();
-        let mut count: u32 = 0;
+        let mut encoded = Encoded::new();
         while let Some(row) = rows.next().map_err(|failure| sqlite_failure(&failure))? {
-            if count > 0 {
-                json.push(',');
-            }
-            json.push(if shape == Shape::Objects { '{' } else { '[' });
-            for (index, key) in keys.iter().enumerate() {
-                if index > 0 {
-                    json.push(',');
-                }
-                if shape == Shape::Objects {
-                    json.push_str(key);
-                    json.push(':');
-                }
-                let value = row
-                    .get_ref(index)
-                    .map_err(|failure| sqlite_failure(&failure))?;
-                write_value(
-                    &mut json,
-                    value,
-                    count,
-                    index as u32,
-                    &mut blobs,
-                    &mut spans,
-                )?;
-            }
-            json.push(if shape == Shape::Objects { '}' } else { ']' });
-            count += 1;
-            if limit.is_some_and(|limit| count as usize >= limit) {
+            encoded.push(row, &keys, shape)?;
+            if limit.is_some_and(|limit| encoded.count as usize >= limit) {
                 break;
             }
         }
-        json.push(']');
-        let any = !spans.is_empty();
-        Ok(NapiRows {
-            json,
-            columns,
-            blobs: any.then(|| Uint8Array::new(blobs)),
-            spans: any.then(|| Uint32Array::new(spans)),
-        })
+        Ok(encoded.finish(&columns))
     }
 
     /// Close the connection, finalising every statement it prepared. Closing twice does nothing.
     #[napi]
-    pub fn close(&mut self) -> napi::Result<()> {
-        match self.inner.take() {
+    pub fn close(&self) -> napi::Result<()> {
+        let mut inner = self.inner.try_borrow_mut().map_err(|_| {
+            thrown(json!({
+                "kind": "sqlite",
+                "code": "SQLITE_BUSY",
+                "message": "the database cannot be closed while its rows are being read",
+            }))
+        })?;
+        match inner.take() {
             Some(database) => database.close().map_err(|failure| sqlite_failure(&failure)),
             None => Ok(()),
         }

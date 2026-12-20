@@ -72,6 +72,11 @@ interface NativeConnection {
   get(sql: string, params: readonly SQLQueryBindings[]): NativeRows;
   all(sql: string, params: readonly SQLQueryBindings[]): NativeRows;
   values(sql: string, params: readonly SQLQueryBindings[]): NativeRows;
+  each(
+    sql: string,
+    params: readonly SQLQueryBindings[],
+    visit: (rows: NativeRows) => boolean,
+  ): void;
   close(): void;
 }
 
@@ -248,9 +253,25 @@ export class Statement {
     return call(() => decode<unknown[]>(this.#connection.values(this.sql, params)));
   }
 
-  /** Every row, one at a time. */
-  *iterate(...params: SQLQueryBindings[]): IterableIterator<unknown> {
-    yield* this.all(...params);
+  /**
+   * Call `visit` with every row, in order. The rows are read a batch at a time, so a scan of a
+   * large table never holds all of it. What `visit` throws ends the read and is thrown from here.
+   */
+  forEach(params: readonly SQLQueryBindings[], visit: (row: unknown) => void): void {
+    // Carried out past the native frames rather than thrown through them.
+    let stopped: { readonly thrown: unknown } | undefined;
+    call(() =>
+      this.#connection.each(this.sql, params, (rows) => {
+        try {
+          for (const row of decode(rows)) visit(row);
+          return true;
+        } catch (thrown) {
+          stopped = { thrown };
+          return false;
+        }
+      }),
+    );
+    if (stopped) throw stopped.thrown;
   }
 
   finalize(): void {

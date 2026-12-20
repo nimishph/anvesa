@@ -303,9 +303,8 @@ export class SqliteVectorStore implements VectorStore {
     // strict close of the database fail.
     const scan = db.prepare(select);
     try {
-      for (const row of scan.iterate(options.channel, options.model) as Iterable<
-        ScanRow & { card?: string }
-      >) {
+      scan.forEach([options.channel, options.model], (found) => {
+        const row = found as ScanRow & { card?: string };
         seen += 1;
         if (seen % DEADLINE_CHECK_EVERY === 0) {
           options.deadline?.throwIfExpired('search the vector store');
@@ -316,7 +315,7 @@ export class SqliteVectorStore implements VectorStore {
           });
         }
         if (options.filter && row.card !== undefined) {
-          if (!options.filter(parseCard(row.card, row.id))) continue;
+          if (!options.filter(parseCard(row.card, row.id))) return;
         }
         // Copy into aligned memory: the row's bytes may start at any offset.
         scratchBytes.set(row.vector);
@@ -328,7 +327,7 @@ export class SqliteVectorStore implements VectorStore {
         } else {
           collector.add(scored);
         }
-      }
+      });
     } finally {
       scan.finalize();
     }
