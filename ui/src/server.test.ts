@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { afterAll, describe, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { connect } from 'node:net';
@@ -17,7 +17,7 @@ import { buildDashboardUrl, ensureUiRunning, type LiveRetriever, startUiServer }
 
 interface ApiResponse {
   readonly success: boolean;
-  /** Why there is no answer (this checkout may have no index), when there is none. */
+  /** Why there is no answer, when there is none. */
   readonly state?: string;
 }
 
@@ -49,6 +49,15 @@ async function occupy(port: number): Promise<() => Promise<void>> {
   return () => new Promise((done) => blocker.close(() => done()));
 }
 
+/**
+ * A project with nothing in it, and no models, for tests that are not about the index. Without a
+ * root the server opens the index of the directory the tests run in and loads its encoder, which
+ * is slow and depends on what this machine has indexed.
+ */
+const emptyRoot = mkdtempSync(join(tmpdir(), 'anvesa-ui-empty-'));
+const emptyProject = { root: emptyRoot, models: join(emptyRoot, 'models') };
+afterAll(() => rmSync(emptyRoot, { recursive: true, force: true }));
+
 describe('anvesa-ui server', () => {
   test('buildDashboardUrl constructs target URLs with search parameters', () => {
     expect(buildDashboardUrl('http://localhost:3847')).toBe('http://localhost:3847');
@@ -66,6 +75,7 @@ describe('anvesa-ui server', () => {
 
   test('ensureUiRunning starts or reuses running instance', async () => {
     const running = await ensureUiRunning({
+      ...emptyProject,
       port: 3899,
       open: false,
       queryParams: { q: 'token' },
@@ -87,7 +97,7 @@ describe('anvesa-ui server', () => {
   });
 
   test('serves web assets and requires session token for JSON API endpoints', async () => {
-    const instance = await startUiServer({ port: 3898, open: false });
+    const instance = await startUiServer({ ...emptyProject, port: 3898, open: false });
 
     try {
       // Static assets are accessible without token
@@ -283,7 +293,7 @@ describe('anvesa-ui server', () => {
   });
 
   test('rejects requests with invalid Host header and blocks path traversal', async () => {
-    const instance = await startUiServer({ port: 3897, open: false });
+    const instance = await startUiServer({ ...emptyProject, port: 3897, open: false });
 
     try {
       // Invalid Host header returns 403 Forbidden
@@ -314,9 +324,11 @@ describe('anvesa-ui server', () => {
   test('a port asked for that is taken is an error, and nothing is left running', async () => {
     const release = await occupy(3896);
     try {
-      await expect(startUiServer({ port: 3896, open: false })).rejects.toThrow(/port/);
+      await expect(startUiServer({ ...emptyProject, port: 3896, open: false })).rejects.toThrow(
+        /port/,
+      );
       // The failed start did not register itself, so the next call starts afresh.
-      const started = await ensureUiRunning({ port: 3895, open: false });
+      const started = await ensureUiRunning({ ...emptyProject, port: 3895, open: false });
       try {
         expect(started.port).toBe(3895);
       } finally {
@@ -336,7 +348,7 @@ describe('anvesa-ui server', () => {
       return undefined;
     });
     try {
-      const instance = await startUiServer({ open: false });
+      const instance = await startUiServer({ ...emptyProject, open: false });
       try {
         expect(instance.port).not.toBe(3847);
         expect(instance.port).toBeGreaterThan(0);
