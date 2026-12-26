@@ -531,15 +531,12 @@ export async function syncHubMeans(
     // strict close of the database fail.
     const statement = db.prepare('SELECT id, model, vector FROM card_vectors WHERE channel = ?');
     try {
-      for (const row of statement.iterate(CHANNEL) as Iterable<{
-        id: string;
-        model: string;
-        vector: Uint8Array;
-      }>) {
+      statement.forEach([CHANNEL], (found) => {
+        const row = found as { id: string; model: string; vector: Uint8Array };
         const list = byModel.get(row.model) ?? [];
         list.push({ id: row.id, vector: floats(row.vector) });
         byModel.set(row.model, list);
-      }
+      });
     } finally {
       statement.finalize();
     }
@@ -634,21 +631,22 @@ export function rankSymbols(options: {
         WHERE v.channel = ? AND v.model = ?`,
     );
     try {
-      for (const row of statement.iterate(CHANNEL, options.model) as Iterable<{
-        id: string;
-        group_key: string;
-        vector: Uint8Array;
-        path: string;
-        mean: number | null;
-      }>) {
-        if (options.include && !options.include(row.path)) continue;
+      statement.forEach([CHANNEL, options.model], (found) => {
+        const row = found as {
+          id: string;
+          group_key: string;
+          vector: Uint8Array;
+          path: string;
+          mean: number | null;
+        };
+        if (options.include && !options.include(row.path)) return;
         out.push({
           id: row.id,
           group: row.group_key,
           vector: floats(row.vector),
           hubMean: row.mean ?? 0,
         });
-      }
+      });
     } finally {
       statement.finalize();
     }

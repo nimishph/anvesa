@@ -959,6 +959,63 @@ describe('prepared statements', () => {
     database.close();
   });
 
+  // Many batches by rows (256 each) and, with 4 KB blobs, by bytes (1 MB each).
+  const MANY = `WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < ? - 1)
+                SELECT i, CAST(printf('%08d', i) AS BLOB) AS tag, zeroblob(?) AS pad FROM n`;
+
+  test.each([
+    [3000, 0],
+    [2500, 4096],
+  ])('forEach hands over all %i rows, in order, blobs intact', (count, pad) => {
+    const database = StoreDatabase.open(MEMORY_DATABASE);
+    database.guard('scan', (db) => {
+      const seen: string[] = [];
+      statement(db, MANY).forEach([count, pad], (found) => {
+        const row = found as { i: number; tag: Uint8Array; pad: Uint8Array };
+        expect(row.pad.byteLength).toBe(pad);
+        seen.push(`${row.i}:${new TextDecoder().decode(row.tag)}`);
+      });
+      expect(seen).toEqual(
+        Array.from({ length: count }, (_, i) => `${i}:${String(i).padStart(8, '0')}`),
+      );
+    });
+    database.close();
+  });
+
+  test('forEach stops at what the visitor throws, and the connection stays usable', () => {
+    const database = StoreDatabase.open(MEMORY_DATABASE);
+    database.guard('scan', (db) => {
+      const thrown = new OperationAbortedError('enough');
+      let visited = 0;
+      // An endless result: only reading it a batch at a time can stop.
+      const endless = `WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n)
+                       SELECT i FROM n`;
+      expect(() =>
+        statement(db, endless).forEach([], () => {
+          visited += 1;
+          if (visited === 1500) throw thrown;
+        }),
+      ).toThrow(thrown);
+      expect(visited).toBe(1500);
+      expect(statement(db, 'SELECT 1 AS n').get()).toEqual({ n: 1 });
+    });
+    database.close();
+  });
+
+  test('a visitor may query the same connection, but not close it', () => {
+    const database = StoreDatabase.open(MEMORY_DATABASE);
+    const db = database.connection('scan');
+    let visited = 0;
+    statement(db, 'SELECT 1 AS n UNION ALL SELECT 2').forEach([], () => {
+      visited += 1;
+      expect(statement(db, 'SELECT 3 AS n').get()).toEqual({ n: 3 });
+      expect(() => db.close()).toThrow('while its rows are being read');
+    });
+    expect(visited).toBe(2);
+    expect(db.isClosed).toBe(false);
+    database.close();
+  });
+
   test('no store code uses db.query, whose cache leaks past 20 statements', () => {
     const here = dirname(fileURLToPath(import.meta.url));
     const dirs = [here, join(here, '..', '..', '..', 'retriever', 'src')];
