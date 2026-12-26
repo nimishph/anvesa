@@ -1,7 +1,7 @@
-import { Database } from 'bun:sqlite';
 import { afterAll, describe, expect, test } from 'bun:test';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
+import { DatabaseSync as Database } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { Deadline, InvalidArgumentError, OperationAbortedError } from '@cntxt-labs/anvesa-core';
 import { inputFile, makeCard, vectorStoreContract } from '@cntxt-labs/anvesa-dense';
@@ -59,7 +59,7 @@ const SCHEMA_VERSION = storeSchemaVersion();
 
 /** Hold the write lock, say so on stdout, and keep it for `holdMs`. */
 const HOLDS_THE_WRITE_LOCK = `
-import { Database } from 'bun:sqlite';
+import { DatabaseSync as Database } from 'node:sqlite';
 const [target, holdMs] = process.argv.slice(2);
 const db = new Database(target);
 db.exec('PRAGMA busy_timeout = 0');
@@ -72,14 +72,14 @@ db.close();
 
 /** Bring the index up to date under the write lock, and only then let go of it. */
 const UPGRADES_THE_INDEX = `
-import { Database } from 'bun:sqlite';
+import { DatabaseSync as Database } from 'node:sqlite';
 const [schemaUrl, target, holdMs] = process.argv.slice(2);
 const { storeMigrations } = await import(schemaUrl);
 const MIGRATIONS = storeMigrations();
 const db = new Database(target);
 db.exec('PRAGMA busy_timeout = 0');
 db.exec('BEGIN IMMEDIATE');
-const from = db.query('PRAGMA user_version').get().user_version;
+const from = db.prepare('PRAGMA user_version').get().user_version;
 for (const migration of MIGRATIONS.filter((one) => one.version > from)) {
   db.exec(migration.sql);
   db.exec(\`PRAGMA user_version = \${migration.version}\`);
@@ -182,7 +182,7 @@ async function collide(
 function olderSchemaIndex(journal: 'wal' | 'delete' = 'wal'): string {
   const path = dbPath();
   mkdirSync(dirname(path), { recursive: true });
-  const raw = new Database(path, { create: true });
+  const raw = new Database(path);
   if (journal === 'wal') raw.exec('PRAGMA journal_mode = WAL');
   raw.exec(MIGRATIONS[0]?.sql ?? '');
   // Something to lose, as an index in use has: an empty one is not copied before an upgrade.
@@ -194,10 +194,11 @@ function olderSchemaIndex(journal: 'wal' | 'delete' = 'wal'): string {
 
 /** The schema version a file on disk is at, read without opening it as an index. */
 function schemaVersionOf(path: string): number {
-  // Not read-only: macOS's system SQLite (bun:sqlite's there) cannot open a WAL index read-only
+  // Not read-only: macOS's system SQLite (which Bun's driver used there) cannot open a WAL index read-only
   // once the store's SQLite has closed it cleanly and removed its -wal file. Nothing is written.
-  const raw = new Database(path, { readwrite: true });
-  const version = (raw.query('PRAGMA user_version').get() as { user_version: number }).user_version;
+  const raw = new Database(path);
+  const version = (raw.prepare('PRAGMA user_version').get() as { user_version: number })
+    .user_version;
   raw.close();
   return version;
 }
@@ -259,7 +260,7 @@ describe('opening the database', () => {
     const path = dbPath();
     mkdirSync(dirname(path), { recursive: true });
     // Build a database exactly as the first release would have left it.
-    const old = new Database(path, { create: true });
+    const old = new Database(path);
     const [first] = MIGRATIONS;
     old.exec(first?.sql ?? '');
     old.exec('PRAGMA user_version = 1');
@@ -304,7 +305,7 @@ describe('opening the database', () => {
     const path = dbPath();
     StoreDatabase.open(path).close();
     const other = join(makeTree({}), 'other.db');
-    const raw = new Database(other, { create: true });
+    const raw = new Database(other);
     raw.exec('CREATE TABLE unrelated (x INTEGER)');
     raw.close();
     expect(() => StoreDatabase.open(other)).toThrow(StoreSchemaError);
@@ -402,7 +403,7 @@ describe('copying an index before it is upgraded', () => {
     // What a process sees when another is creating the same index at that moment.
     const path = dbPath();
     mkdirSync(dirname(path), { recursive: true });
-    const raw = new Database(path, { create: true });
+    const raw = new Database(path);
     raw.exec('PRAGMA journal_mode = WAL');
     raw.exec(MIGRATIONS[0]?.sql ?? '');
     raw.exec('PRAGMA user_version = 1');
@@ -878,21 +879,21 @@ describe('vector store specifics', () => {
   test('an index from before vectors had their own table keeps its cards and is compacted', async () => {
     const path = dbPath();
     mkdirSync(dirname(path), { recursive: true });
-    const raw = new Database(path, { create: true });
+    const raw = new Database(path);
     raw.exec('PRAGMA journal_mode = WAL');
     for (const migration of MIGRATIONS.filter((m) => m.version <= 8)) raw.exec(migration.sql);
     raw.exec('PRAGMA user_version = 8');
     const vector = new Float32Array([0.6, 0.8]);
     const card = cardOf('a.md', 'one');
     raw
-      .query(
+      .prepare(
         `INSERT INTO vector_sources (channel, path, model, content_hash, transformer_version, cards, quarantined)
          VALUES ('demo', 'a.md', 'm', 'h', '1', 1, 0)`,
       )
       .run();
-    raw.query("INSERT INTO vector_dims (channel, model, dims) VALUES ('demo', 'm', 2)").run();
+    raw.prepare("INSERT INTO vector_dims (channel, model, dims) VALUES ('demo', 'm', 2)").run();
     raw
-      .query(
+      .prepare(
         `INSERT INTO cards (channel, id, path, model, group_key, card, dims, vector)
          VALUES ('demo', ?, 'a.md', 'm', 'a.md#one', ?, 2, ?)`,
       )

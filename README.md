@@ -42,7 +42,8 @@ anvesa-<version>-<platform>/
 Parsing is native: the program's addon has the grammars of JavaScript, TypeScript, TSX, Vue, CSS,
 Python, Go, Rust, Java, C, C++, Ruby, C# and PHP compiled in, so those need no download
 (`anvesa grammar list` shows them as `native`). A language without a compiled grammar is parsed from a
-WebAssembly grammar instead, installed on demand; so is everything where the native addon cannot run.
+WebAssembly grammar instead, installed on demand. Without the native addon, commands stop at once with
+`SYNTAX_NATIVE_MISSING`; there is no slower fallback.
 Models and wasm grammars work offline once installed:
 
 ```sh
@@ -492,7 +493,8 @@ cli -> retriever -> indexer -> dense -> structural -> syntax -> core
 Each package may import only the ones to its right, and only through their `src/index.ts`
 (`.dependency-cruiser.cjs`). `embedder` implements `dense`'s `Embedder`; `eval` measures the rest.
 
-The index store runs on the Rust addon (`crates/anvesa-store`, through `crates/anvesa-napi`): it
+Parsing the built-in languages, vector math and rank fusion run only in the Rust addon
+(`crates/anvesa-napi`), and so does the index store (`crates/anvesa-store`): it
 opens the index, owns its schema (`crates/anvesa-store/migrations`) and runs the store's
 statements. Build it once after cloning, and again after changing anything under `crates/`, with
 `bun run native:build`; it needs a Rust toolchain.
@@ -502,6 +504,7 @@ statements. Build it once after cloning, and again after changing anything under
 | `bun run native:build` | build the Rust addon into `crates/anvesa-napi/anvesa_napi.node` |
 | `bun run check` | lint, typecheck, boundaries, tests |
 | `bun run lint` / `lint:fix` | Biome |
+| `bun run reach` | a live graph of what each CLI command reaches, down to the Rust crates |
 | `bun run typecheck` | `tsc --noEmit` |
 | `bun run boundaries` | dependency-cruiser |
 | `bun test` | all tests, including the rule tests |

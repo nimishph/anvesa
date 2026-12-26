@@ -7,7 +7,7 @@
  * the top of a single lane, and no lane's scale can drown another.
  */
 
-import { isRustDenseEnabled, loadRustDense, type NapiLane } from '@cntxt-labs/anvesa-dense';
+import { type NapiLane, requireRustDense } from '@cntxt-labs/anvesa-dense';
 
 /** The constant from the RRF paper; it damps the advantage of the very top ranks. */
 export const DEFAULT_RRF_K = 60;
@@ -50,69 +50,33 @@ export interface Fused<T> {
   readonly foundBy: readonly Contribution[];
 }
 
+/**
+ * Fused in the native addon (crates/anvesa-core): a lane counts an item once, at its best rank; ties
+ * on `score` go to the higher `bestScore`, then to the key, so order is stable.
+ */
 export function fuse<T>(lanes: readonly Lane<T>[], k: number = DEFAULT_RRF_K): Fused<T>[] {
-  if (isRustDenseEnabled()) {
-    const native = loadRustDense();
-    if (native) {
-      const itemMap = new Map<string, T>();
-      const nativeLanes: NapiLane[] = [];
-      for (const lane of lanes) {
-        if (lane.weight <= 0) continue;
-        const hits: { key: string; score?: number }[] = [];
-        for (const h of lane.hits) {
-          if (!itemMap.has(h.key)) itemMap.set(h.key, h.item);
-          hits.push({ key: h.key, ...(h.score !== undefined ? { score: h.score } : {}) });
-        }
-        nativeLanes.push({ name: lane.name, weight: lane.weight, hits });
-      }
-
-      const results = native.fuseRankingsNative(nativeLanes, k);
-      return results.map((r) => ({
-        key: r.key,
-        item: itemMap.get(r.key) as T,
-        score: r.score,
-        bestScore: r.bestScore ?? undefined,
-        foundBy: r.foundBy.map((c) => ({
-          lane: c.lane,
-          rank: c.rank,
-          weight: c.weight,
-          score: c.score ?? undefined,
-        })),
-      }));
-    }
-  }
-
-  const combined = new Map<string, { item: T; score: number; foundBy: Contribution[] }>();
+  const native = requireRustDense('fuse rankings');
+  const items = new Map<string, T>();
+  const nativeLanes: NapiLane[] = [];
   for (const lane of lanes) {
     if (lane.weight <= 0) continue;
-    // A lane may find the same thing more than once (two cards of one symbol). It counts once, at
-    // its best rank, or a lane full of near-duplicates would outvote the others.
-    const counted = new Set<string>();
-    lane.hits.forEach((hit) => {
-      if (counted.has(hit.key)) return;
-      counted.add(hit.key);
-      const rank = counted.size;
-      const entry = combined.get(hit.key) ?? { item: hit.item, score: 0, foundBy: [] };
-      entry.score += lane.weight / (k + rank);
-      entry.foundBy.push({ lane: lane.name, rank, weight: lane.weight, score: hit.score });
-      combined.set(hit.key, entry);
-    });
+    const hits: { key: string; score?: number }[] = [];
+    for (const hit of lane.hits) {
+      if (!items.has(hit.key)) items.set(hit.key, hit.item);
+      hits.push({ key: hit.key, ...(hit.score !== undefined ? { score: hit.score } : {}) });
+    }
+    nativeLanes.push({ name: lane.name, weight: lane.weight, hits });
   }
-  return [...combined.entries()]
-    .map(([key, entry]) => ({ key, ...entry, bestScore: bestRawScore(entry.foundBy) }))
-    .sort(
-      (a, b) =>
-        b.score - a.score ||
-        (b.bestScore ?? Number.NEGATIVE_INFINITY) - (a.bestScore ?? Number.NEGATIVE_INFINITY) ||
-        (a.key < b.key ? -1 : a.key > b.key ? 1 : 0),
-    );
-}
-
-/**
- * Rank alone cannot tell a strong top hit from a weak one: two lanes with a different number-one
- * tie. When they do, the one a lane scored higher wins, and only then the key, so order is stable.
- */
-function bestRawScore(found: readonly Contribution[]): number | undefined {
-  const scored = found.map((entry) => entry.score).filter((score) => score !== undefined);
-  return scored.length === 0 ? undefined : Math.max(...scored);
+  return native.fuseRankingsNative(nativeLanes, k).map((fused) => ({
+    key: fused.key,
+    item: items.get(fused.key) as T,
+    score: fused.score,
+    bestScore: fused.bestScore ?? undefined,
+    foundBy: fused.foundBy.map((found) => ({
+      lane: found.lane,
+      rank: found.rank,
+      weight: found.weight,
+      score: found.score ?? undefined,
+    })),
+  }));
 }

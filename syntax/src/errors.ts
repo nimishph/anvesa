@@ -160,6 +160,20 @@ export class RuntimeInitError extends SyntaxSubsystemError {
   }
 }
 
+/** The native addon, which parses every built-in language, is not there or cannot be loaded. */
+export class NativeSyntaxMissingError extends SyntaxSubsystemError {
+  readonly code = 'SYNTAX_NATIVE_MISSING';
+
+  constructor(operation: string, failures: readonly string[] = [], init: ErrorInit = {}) {
+    const why = failures.length > 0 ? ` (${failures.join('; ')})` : '';
+    super(`Cannot ${operation}: the native parser (anvesa_napi) is not loaded${why}`, {
+      hint: 'Build it with: bun run native:build',
+      ...init,
+      context: { operation, failures, ...init.context },
+    });
+  }
+}
+
 /** The parser produced no tree for reasons other than a deadline. */
 export class ParseFailedError extends SyntaxSubsystemError {
   readonly code = 'SYNTAX_PARSE_FAILED';

@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>anvesa · CLI reachability</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <header>
+      <div class="brand">
+        <strong>anvesa</strong>
+        <span>CLI reachability</span>
+      </div>
+      <div class="stats" id="stats"></div>
+      <div class="controls">
+        <input id="filter" type="search" placeholder="Filter leaves (e.g. model, --json)" />
+        <label class="select">
+          calls by
+          <select id="resolver" title="Who resolves a call to the function it names">
+            <option value="checker">type checker</option>
+            <option value="index">index</option>
+          </select>
+        </label>
+        <label class="select">
+          guessed calls
+          <select id="policy" title="How calls the index resolved only by name are followed">
+            <option value="unique">unique only</option>
+            <option value="all">all candidates</option>
+            <option value="none">none</option>
+          </select>
+        </label>
+        <label class="check" title="cargo check the native crate: its compile errors break the Rust functions they are in (a minute the first time)"><input id="cargo" type="checkbox" /> cargo check</label>
+        <label class="check"><input id="reindex" type="checkbox" checked /> re-index</label>
+        <label class="check live" title="Watch the sources and rebuild the graph on every change"><input id="live" type="checkbox" /> <i class="dot"></i>live</label>
+        <button type="button" id="recompute" class="primary">Recompute</button>
+        <button type="button" id="runall" title="Run every leaf for real in a copy of the fixture project">Run all</button>
+        <button type="button" id="fit" title="Fit the graph to the window">Fit</button>
+      </div>
+    </header>
+    <div id="status" class="status"></div>
+    <main>
+      <section id="canvas">
+        <svg id="graph" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="graph-title">
+          <title id="graph-title">Reachability graph of the anvesa CLI</title>
+          <defs>
+            <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M0,0 L10,5 L0,10 z" class="arrowhead" />
+            </marker>
+            <marker id="arrow-ok" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M0,0 L10,5 L0,10 z" class="arrowhead ok" />
+            </marker>
+          </defs>
+          <g id="viewport"></g>
+        </svg>
+        <div class="legend">
+          <span><i class="sw ok"></i>closes back to the CLI</span>
+          <span><i class="sw bad"></i>broken: the return never reaches the CLI</span>
+          <span><i class="sw run-ok"></i>ran and returned</span>
+          <span><i class="sw run-warn"></i>ran: a handled error</span>
+          <span><i class="sw run-bad"></i>ran and broke</span>
+          <span class="hint">scroll to zoom · drag to pan · click a ready leaf</span>
+        </div>
+      </section>
+      <aside id="panel">
+        <div class="empty">
+          <h2>Pick a leaf</h2>
+          <p>
+            Every <code>ready</code> node is one way to invoke the CLI. Its long edge goes into the SDK
+            method it calls; the path is followed through the packages to core, across the native addon
+            into the Rust crates, and closes back to <code>anvesa</code> only when nothing on it is broken.
+          </p>
+          <p>Select one to see the chain, then <em>Run</em> it for real to check the return at runtime.</p>
+        </div>
+      </aside>
+    </main>
+    <script type="module" src="app.js"></script>
+  </body>
+</html>

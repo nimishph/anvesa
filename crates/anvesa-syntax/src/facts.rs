@@ -7,7 +7,7 @@
 //! same way.
 
 use crate::outline::{
-    encode_tree, outline_symbols, CompiledMapping, EncodeOptions, EncodeStats, LanguageMapping,
+    encode_tree, symbols_and_plain_variables, CompiledMapping, EncodeOptions, EncodeStats, LanguageMapping,
     OutlineSymbol, TypeBinding, TypeRules, WNode,
 };
 use serde::{Deserialize, Serialize};
@@ -161,7 +161,8 @@ pub fn extract_file(
     };
     let (root, stats) = encode_tree(tree.root_node(), source, &compiled, &options);
     let utf16 = utf16_offsets(source);
-    let placed = place_symbols(path, outline_symbols(&root));
+    let (outlined, plain_variables) = symbols_and_plain_variables(&root);
+    let placed = place_symbols(path, outlined.clone());
 
     let mut scope = NestingCursor::new(&placed);
     let mut calls = CallCollector::default();
@@ -183,6 +184,36 @@ pub fn extract_file(
         let children: Vec<Node> = node.named_children(&mut cursor).collect();
         pending.extend(children.into_iter().rev());
     }
+
+    drop(scope);
+    // A plain variable the file calls by name is a symbol after all (`const render = pipe(a, b)`,
+    // then `render(x)`): the call resolves to it, and what its value calls is its own call.
+    let called: HashSet<&str> = calls
+        .calls
+        .iter()
+        .filter(|call| call.receiver.is_none())
+        .map(|call| call.name.as_str())
+        .collect();
+    let taken: HashSet<&str> = outlined.iter().map(|symbol| symbol.name.as_str()).collect();
+    let promoted: Vec<OutlineSymbol> = plain_variables
+        .into_iter()
+        .filter(|variable| {
+            called.contains(variable.base_name.as_str()) && !taken.contains(variable.name.as_str())
+        })
+        .collect();
+    let placed = if promoted.is_empty() {
+        placed
+    } else {
+        // Appended after the outline's own symbols, so their ids stay what they were.
+        let mut all = outlined;
+        all.extend(promoted);
+        let placed = place_symbols(path, all);
+        let mut scope = NestingCursor::new(&placed);
+        for (call, &at) in calls.calls.iter_mut().zip(&calls.positions) {
+            call.from = scope.at(at).map(str::to_string);
+        }
+        placed
+    };
 
     let (import_facts, export_facts, computed) = match imports {
         Some(collector) => (collector.imports, collector.exports, collector.computed),
@@ -308,6 +339,11 @@ impl<'p> NestingCursor<'p> {
             }
             let index = self.next;
             self.next += 1;
+            // A field is a symbol but not a scope: what its initializer calls or declares belongs
+            // to the class (a field holding a callable is a method, and is a scope).
+            if candidate.symbol.kind == "property" {
+                continue;
+            }
             self.close_before(candidate.start);
             if candidate.end > position {
                 self.open.push(index);
@@ -417,6 +453,8 @@ struct Callee {
 #[derive(Default)]
 struct CallCollector {
     calls: Vec<CallFact>,
+    /// Where each call starts (UTF-16), in step with `calls`, to attribute them again.
+    positions: Vec<u32>,
     unnamed: u32,
 }
 
@@ -450,6 +488,7 @@ impl CallCollector {
             kind: shape.kind.to_string(),
             line: line_of(node),
         });
+        self.positions.push(at);
     }
 }
 
@@ -1350,4 +1389,71 @@ fn name_of<'s>(node: Option<Node>, expected: &Option<String>, source: &'s str) -
         }
     }
     Some(text(node, source))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn script_mapping() -> LanguageMapping {
+        serde_json::from_str(include_str!(
+            "../../../structural/src/mappings/typescript.json"
+        ))
+        .expect("the bundled mapping parses")
+    }
+
+    #[test]
+    fn a_variable_the_file_calls_is_a_symbol_and_its_value_calls_are_its_own() {
+        let source = "const pipe = (...fs) => (x) => fs.reduce((v, f) => f(v), x);\nconst render = pipe(a, b);\nconst unused = pipe(a);\nfunction main() {\n  return render([]);\n}\n";
+        let facts = extract_file("app.js", "javascript", source, &script_mapping())
+            .unwrap()
+            .facts;
+        let symbols: Vec<(&str, &str)> = facts
+            .symbols
+            .iter()
+            .map(|s| (s.kind.as_str(), s.name.as_str()))
+            .collect();
+        // `unused` is never called by name, so it stays a plain value.
+        assert_eq!(
+            symbols,
+            vec![("function", "pipe"), ("variable", "render"), ("function", "main")]
+        );
+        let calls: Vec<(&str, Option<&str>)> = facts
+            .calls
+            .iter()
+            .filter(|call| call.receiver.is_none() && call.name != "f")
+            .map(|call| (call.name.as_str(), call.from.as_deref()))
+            .collect();
+        assert_eq!(
+            calls,
+            vec![
+                ("pipe", Some("app.js#render")),
+                ("pipe", None),
+                ("render", Some("app.js#main")),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_field_initializer_belongs_to_its_class_and_a_held_callable_is_its_own_scope() {
+        let mapping: LanguageMapping = serde_json::from_str(include_str!(
+            "../../../structural/src/mappings/typescript.json"
+        ))
+        .expect("the bundled mapping parses");
+        let source = "class Store {\n  items = new Map();\n  onSave = () => persist();\n}\n";
+        let extracted = extract_file("a.js", "javascript", source, &mapping).unwrap();
+        let calls: Vec<(&str, Option<&str>)> = extracted
+            .facts
+            .calls
+            .iter()
+            .map(|call| (call.name.as_str(), call.from.as_deref()))
+            .collect();
+        assert_eq!(
+            calls,
+            vec![
+                ("Map", Some("a.js#Store")),
+                ("persist", Some("a.js#Store.onSave")),
+            ]
+        );
+    }
 }

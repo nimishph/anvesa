@@ -39,6 +39,8 @@ export const ATTR = {
    * call to whatever `b` is.
    */
   aliasOf: 'aliasOf',
+  /** On a class: what it extends, as written (`Todo`, `Taggable(Base)`). */
+  extends: 'extends',
   /** The doc comment (or docstring) attached to a symbol. Written only when `EncodeOptions.docs` is on. */
   doc: 'doc',
   /** Offsets of the node in the source text. Written only when `EncodeOptions.positions` is on. */

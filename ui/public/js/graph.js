@@ -48,36 +48,83 @@ export function initGraphVisualizer(_state, api) {
 
   let nodes = [];
   let links = [];
+  /** The answer drawn last, so Reset can lay it out again from the start. */
+  let lastGraph = null;
   let activeNodeData = null;
 
   function resizeCanvas() {
     if (!canvas?.parentElement) return;
-    width = canvas.parentElement.clientWidth;
-    height = canvas.parentElement.clientHeight;
+    const nextWidth = canvas.parentElement.clientWidth;
+    const nextHeight = canvas.parentElement.clientHeight;
+    // A hidden view measures 0 x 0: keep the last size until it is shown.
+    if (!nextWidth || !nextHeight) return;
+    // Keep the drawing centred where it was relative to the new size.
+    panX += (nextWidth - width) / 2;
+    panY += (nextHeight - height) / 2;
+    width = nextWidth;
+    height = nextHeight;
     canvas.width = width * window.devicePixelRatio;
     canvas.height = height * window.devicePixelRatio;
     canvas.style.width = `${width}px`;
     canvas.style.height = `${height}px`;
-    ctx.scale(window.devicePixelRatio, window.devicePixelRatio);
+    // Set, not multiply: resizing again must not compound the scale.
+    ctx.setTransform(window.devicePixelRatio, 0, 0, window.devicePixelRatio, 0, 0);
   }
 
-  window.addEventListener('resize', resizeCanvas);
+  // The view starts hidden, so the canvas is sized when its container first gets a size, and
+  // again whenever that size changes (a window resize, the view being shown).
+  new ResizeObserver(resizeCanvas).observe(canvas.parentElement);
   resizeCanvas();
 
   // Load symbol into graph
   async function loadSymbolGraph(symName) {
     if (symbolInput) symbolInput.value = symName;
 
+    let resp;
     try {
-      const resp = await api.getNeighbors(symName);
-      if (resp?.success && resp.neighbors) {
-        buildGraphStructure(resp.neighbors, symName);
-      } else {
-        showGraphPanel(stateOf(resp) ?? { state: 'error', error: `no graph for ${symName}` });
-      }
+      resp = await api.getNeighbors(symName);
     } catch (err) {
-      showGraphPanel(unreachable(err));
+      return showGraphPanel(unreachable(err));
     }
+    if (!resp?.success || !resp.neighbors) {
+      return showGraphPanel(stateOf(resp) ?? { state: 'error', error: `no graph for ${symName}` });
+    }
+    // A failure drawing the answer is this page's, not the server's: say so as it is.
+    try {
+      lastGraph = { data: resp.neighbors, name: symName };
+      buildGraphStructure(resp.neighbors, symName);
+    } catch (err) {
+      showGraphPanel({ state: 'error', error: `could not draw the graph: ${err?.message ?? err}` });
+    }
+  }
+
+  /** The edges of a page the server sends (`{ items, total }`); a bare array is taken as it is. */
+  function edgesOf(page) {
+    if (Array.isArray(page)) return page;
+    return Array.isArray(page?.items) ? page.items : [];
+  }
+
+  /**
+   * What a node needs from one edge: a caller edge names its symbol in `from`, a callee edge in
+   * `to`, both as `path#name`. A caller with no `#` is a file's top level; a callee under
+   * `global#` is outside the project, and one with no `#` is a name the linker could not resolve.
+   */
+  function endOf(edge, idKey) {
+    const id = edge?.[idKey] ?? '';
+    const hash = id.indexOf('#');
+    const unresolved = edge?.kind === 'unresolved';
+    const external = id.startsWith('global#') || edge?.kind === 'external';
+    let name = edge?.symbol?.name ?? edge?.name ?? (hash >= 0 ? id.slice(hash + 1) : id);
+    let kind = edge?.symbol?.kind ?? (external ? 'external' : 'function');
+    if (hash < 0 && idKey === 'from') {
+      name = `${id} (top level)`;
+      kind = 'module';
+    } else if (unresolved) {
+      name = `${name} (unresolved)`;
+      kind = 'unresolved';
+    }
+    const path = external || unresolved ? '' : (edge?.path ?? (hash >= 0 ? id.slice(0, hash) : id));
+    return { name, kind, path };
   }
 
   function buildGraphStructure(data, rootName) {
@@ -99,13 +146,13 @@ export function initGraphVisualizer(_state, api) {
       y: 0,
       vx: 0,
       vy: 0,
-      callersCount: data?.callers?.length || 0,
-      calleesCount: data?.callees?.length || 0,
+      callersCount: data?.callers?.total ?? edgesOf(data?.callers).length,
+      calleesCount: data?.callees?.total ?? edgesOf(data?.callees).length,
     };
     nodes.push(targetNode);
 
     // Callers (Incoming Links)
-    const callers = data?.callers || [];
+    const callers = edgesOf(data?.callers).map((edge) => endOf(edge, 'from'));
     callers.forEach((c, idx) => {
       const angle = (idx / Math.max(1, callers.length)) * Math.PI - Math.PI / 2;
       const dist = 160 + (idx % 2) * 30;
@@ -127,7 +174,7 @@ export function initGraphVisualizer(_state, api) {
     });
 
     // Callees (Outgoing Links)
-    const callees = data?.callees || [];
+    const callees = edgesOf(data?.callees).map((edge) => endOf(edge, 'to'));
     callees.forEach((c, idx) => {
       const angle = (idx / Math.max(1, callees.length)) * Math.PI + Math.PI / 2;
       const dist = 170 + (idx % 2) * 30;
@@ -149,7 +196,7 @@ export function initGraphVisualizer(_state, api) {
     });
 
     // Neighbors (Amber)
-    const neighbors = data?.neighbors || [];
+    const neighbors = edgesOf(data?.neighbors);
     neighbors.forEach((n, idx) => {
       const node = {
         id: `neighbor_${idx}`,
@@ -366,11 +413,27 @@ export function initGraphVisualizer(_state, api) {
     dragNode = null;
   });
 
+  /** Zoom about the canvas centre, within the range the canvas draws legibly. */
+  function zoomBy(factor) {
+    // biome-ignore lint/plugin: the zoom range of the canvas, not a cap on any result
+    scale = Math.min(Math.max(scale * factor, 0.4), 3.0);
+  }
+
   canvas.addEventListener('wheel', (e) => {
     e.preventDefault();
-    const zoomFactor = e.deltaY < 0 ? 1.1 : 0.9;
-    // biome-ignore lint/plugin: the zoom range of the canvas, not a cap on any result
-    scale = Math.min(Math.max(scale * zoomFactor, 0.4), 3.0);
+    zoomBy(e.deltaY < 0 ? 1.1 : 0.9);
+  });
+
+  document.getElementById('btnZoomIn')?.addEventListener('click', () => zoomBy(1.2));
+  document.getElementById('btnZoomOut')?.addEventListener('click', () => zoomBy(1 / 1.2));
+  // Reset: lay the last graph out afresh (node positions, pan and zoom), as when it was loaded.
+  document.getElementById('btnResetView')?.addEventListener('click', () => {
+    if (lastGraph) buildGraphStructure(lastGraph.data, lastGraph.name);
+    else {
+      scale = 1;
+      panX = width / 2;
+      panY = height / 2;
+    }
   });
 
   // Node Inspector Modal
@@ -416,6 +479,8 @@ export function initGraphVisualizer(_state, api) {
   window.navigateToGraphSymbol = (symName) => {
     const navBtn = document.querySelector('[data-view="graph"]');
     if (navBtn) navBtn.click();
+    // From the repomap or routes tab: the graph is drawn on the call graph tab.
+    switchGraphSubView('callgraph');
     loadSymbolGraph(symName);
   };
 
@@ -437,6 +502,7 @@ export function initGraphVisualizer(_state, api) {
     btnSubCallGraph.addEventListener('click', () => switchGraphSubView('callgraph'));
   if (btnSubRepomap) btnSubRepomap.addEventListener('click', () => switchGraphSubView('repomap'));
   if (btnSubRoutes) btnSubRoutes.addEventListener('click', () => switchGraphSubView('routes'));
+  document.getElementById('repomapBudgetSelect')?.addEventListener('change', () => loadRepomap());
 
   // Render Repomap
   async function loadRepomap() {
@@ -446,7 +512,8 @@ export function initGraphVisualizer(_state, api) {
 
     let repomap;
     try {
-      const resp = await api.getRepoMap();
+      const budget = document.getElementById('repomapBudgetSelect')?.value;
+      const resp = await api.getRepoMap(budget);
       const panel = stateOf(resp);
       if (panel) {
         showStatePanel(repomapTree, panel);
@@ -463,12 +530,22 @@ export function initGraphVisualizer(_state, api) {
       showStatePanel(repomapTree, { state: 'empty', error: 'no files ranked in this scope' });
       return;
     }
-    repomapTree.innerHTML = files
-      .map((file) => {
-        const prPct = `${(file.pageRank * 100).toFixed(1)}%`;
-        const safePath = escapeHtml(file.path);
-        const safePrPct = escapeHtml(prPct);
-        return `
+    // `score` is the file's PageRank: a share of the whole graph, so small numbers. The bar shows
+    // it against the top file, the label the score itself.
+    const top = Math.max(...files.map((file) => Number(file.score) || 0)) || 1;
+    const used = repomap.budget;
+    const summary = used
+      ? `<div class="repomap-summary">${escapeHtml(used.shownFiles)} of ${escapeHtml(repomap.totalFiles)} files, ${escapeHtml(used.used)} of ${escapeHtml(used.tokens)} tokens${used.omittedFiles ? `; ${escapeHtml(used.omittedFiles)} file(s) did not fit` : ''}</div>`
+      : '';
+    repomapTree.innerHTML =
+      summary +
+      files
+        .map((file) => {
+          const score = Number(file.score) || 0;
+          const width = `${((score / top) * 100).toFixed(1)}%`;
+          const safePath = escapeHtml(file.path);
+          const label = `score ${score.toFixed(3)} · ${file.importers ?? 0} importer${file.importers === 1 ? '' : 's'}`;
+          return `
         <div class="repomap-file-card">
           <div class="repomap-file-header">
             <span class="repomap-file-path">
@@ -479,12 +556,12 @@ export function initGraphVisualizer(_state, api) {
               ${safePath}
             </span>
             <div class="symbol-rank-meter">
-              <span style="font-size:0.75rem;font-family:var(--font-mono);color:var(--text-secondary);">Weight: ${safePrPct}</span>
-              <div class="rank-bar-bg"><div class="rank-bar-fill" style="width:${safePrPct}"></div></div>
+              <span style="font-size:0.75rem;font-family:var(--font-mono);color:var(--text-secondary);" title="PageRank over imports and calls; the bar is relative to the top file">${escapeHtml(label)}</span>
+              <div class="rank-bar-bg"><div class="rank-bar-fill" style="width:${width}"></div></div>
             </div>
           </div>
           <div class="repomap-symbols-list">
-            ${file.symbols
+            ${(file.symbols ?? [])
               .map(
                 (sym) => `
               <div class="repomap-symbol-item">
@@ -493,7 +570,7 @@ export function initGraphVisualizer(_state, api) {
                   <a href="javascript:void(0)" class="symbol-name-text" data-symbol="${escapeHtml(sym.name)}">${escapeHtml(sym.name)}</a>
                 </div>
                 <div style="font-size:0.75rem;font-family:var(--font-mono);color:var(--text-tertiary);">
-                  ${escapeHtml(sym.callers)} callers
+                  ${escapeHtml(sym.callers ?? 0)} caller${sym.callers === 1 ? '' : 's'}
                 </div>
               </div>
             `,
@@ -502,8 +579,8 @@ export function initGraphVisualizer(_state, api) {
           </div>
         </div>
       `;
-      })
-      .join('');
+        })
+        .join('');
 
     repomapTree.querySelectorAll('.symbol-name-text').forEach((el) => {
       el.addEventListener('click', () => {

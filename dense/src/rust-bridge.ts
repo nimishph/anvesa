@@ -1,12 +1,14 @@
 /**
  * NAPI-RS native Rust bridge for @cntxt-labs/anvesa-dense.
- * Delegates SIMD vector math, normalization, and batch top-k scanning to crates/anvesa-napi.
+ * SIMD vector math, normalization, batch top-k scanning and rank fusion live in crates/anvesa-napi,
+ * and only there: without the addon they throw `NativeDenseMissingError`.
  */
 
 import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { NativeDenseMissingError } from './errors.ts';
 
 const require = createRequire(import.meta.url);
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -68,8 +70,7 @@ export interface RustDenseBinding {
   ): ScoredIndex[];
   batchDotProduct(query: Float32Array, vectorsBuffer: Uint8Array, dims: number): Float32Array;
   fuseRankingsNative(lanes: readonly NapiLane[], k?: number): NapiFusedResult[];
-  /** Absent from addons built before it existed; callers check before they call. */
-  scanVectorsNative?(
+  scanVectorsNative(
     dbPath: string,
     channel: string,
     model: string,
@@ -79,55 +80,47 @@ export interface RustDenseBinding {
     remainingMs?: number,
   ): NapiScanResult;
   /** Close the connection `scanVectorsNative` keeps for `dbPath`. */
-  releaseVectorScan?(dbPath: string): void;
+  releaseVectorScan(dbPath: string): void;
 }
 
 let nativeModule: RustDenseBinding | null = null;
 let attempted = false;
-let forcePureTs = false;
+/** Why each candidate that exists could not be loaded, for the error that says so. */
+let loadFailures: string[] = [];
 
-export function setRustDenseEnabled(enabled: boolean): void {
-  forcePureTs = !enabled;
+/** `ANVESA_DISABLE_NATIVE` hides the addon, as if it were not built: tests use it to see the error. */
+function nativeDisabled(): boolean {
+  return process.env.ANVESA_DISABLE_NATIVE === '1' || process.env.ANVESA_DISABLE_NATIVE === 'true';
 }
 
-export function isRustDenseEnabled(): boolean {
-  if (
-    forcePureTs ||
-    process.env.ANVESA_DISABLE_NATIVE === '1' ||
-    process.env.ANVESA_DISABLE_NATIVE === 'true'
-  ) {
-    return false;
-  }
-  return isRustDenseAvailable();
-}
-
+/** The addon, or `null` when it is not built or cannot be loaded. Most callers want {@link requireRustDense}. */
 export function loadRustDense(): RustDenseBinding | null {
-  if (
-    forcePureTs ||
-    process.env.ANVESA_DISABLE_NATIVE === '1' ||
-    process.env.ANVESA_DISABLE_NATIVE === 'true'
-  ) {
-    return null;
-  }
-  if (attempted) {
-    return nativeModule;
-  }
+  if (nativeDisabled()) return null;
+  if (attempted) return nativeModule;
   attempted = true;
-
-  const candidates = rustDenseBindingCandidates();
-
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) {
-      try {
-        nativeModule = require(candidate) as RustDenseBinding;
-        return nativeModule;
-      } catch (failure) {
-        if (failure) continue;
-      }
+  loadFailures = [];
+  for (const candidate of rustDenseBindingCandidates()) {
+    if (!existsSync(candidate)) continue;
+    try {
+      nativeModule = require(candidate) as RustDenseBinding;
+      return nativeModule;
+    } catch (failure) {
+      loadFailures.push(
+        `${candidate}: ${failure instanceof Error ? failure.message : String(failure)}`,
+      );
     }
   }
-
   return null;
+}
+
+/**
+ * The addon, or a `NativeDenseMissingError` saying how to build it: vector math and rank fusion
+ * have no other implementation.
+ */
+export function requireRustDense(operation: string): RustDenseBinding {
+  const native = loadRustDense();
+  if (!native) throw new NativeDenseMissingError(operation, nativeDisabled() ? [] : loadFailures);
+  return native;
 }
 
 export function rustDenseBindingCandidates(moduleDir = __dirname): readonly string[] {
@@ -148,12 +141,5 @@ export function rustDenseBindingCandidates(moduleDir = __dirname): readonly stri
 }
 
 export function isRustDenseAvailable(): boolean {
-  if (
-    forcePureTs ||
-    process.env.ANVESA_DISABLE_NATIVE === '1' ||
-    process.env.ANVESA_DISABLE_NATIVE === 'true'
-  ) {
-    return false;
-  }
   return loadRustDense() !== null;
 }

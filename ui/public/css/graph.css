@@ -520,3 +520,10 @@
 .route-handler {
   color: var(--accent-primary-light);
 }
+
+.repomap-summary {
+  margin: 0 0 0.75rem;
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+}

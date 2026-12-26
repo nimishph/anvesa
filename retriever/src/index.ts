@@ -50,10 +50,12 @@ export {
 } from './learned-ranker.ts';
 export * from './mappings.ts';
 export * from './models.ts';
+export { requireNativeAddon } from './native.ts';
 export * from './pattern-runner.ts';
 export * from './redteam.ts';
 export { fenceUntrusted } from './render.ts';
 export * from './retriever.ts';
 export { pathScope } from './scope.ts';
 export { type StructuralCoverage, StructuralLane } from './structural-lane.ts';
+export * from './structure.ts';
 export { workspaceSource } from './workspace-source.ts';

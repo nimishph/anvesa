@@ -1,5 +1,4 @@
-import { Database } from 'bun:sqlite';
-import { afterAll, afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { afterAll, describe, expect, test } from 'bun:test';
 import {
   copyFileSync,
   existsSync,
@@ -11,11 +10,11 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { DatabaseSync as Database } from 'node:sqlite';
 import {
   CONFIG_SCHEMA_URL,
   type Embedder,
   ModelCache,
-  nativeLanguageKeys,
   npmPackageSource,
   SyntaxRuntime,
 } from '@cntxt-labs/anvesa-retriever';
@@ -95,23 +94,6 @@ interface Ran {
 
 async function cli(root: string, ...argv: string[]): Promise<Ran> {
   return cliWith({}, root, ...argv);
-}
-
-/**
- * Every registered language is parsed natively where the addon is built, so nothing would be
- * missing. These tests are about fetching and pinning wasm grammars, which is what a machine
- * without the addon does: they run with it turned off.
- */
-function onWasmOnly(): void {
-  let before: string | undefined;
-  beforeEach(() => {
-    before = process.env.ANVESA_DISABLE_NATIVE;
-    process.env.ANVESA_DISABLE_NATIVE = '1';
-  });
-  afterEach(() => {
-    if (before === undefined) delete process.env.ANVESA_DISABLE_NATIVE;
-    else process.env.ANVESA_DISABLE_NATIVE = before;
-  });
 }
 
 async function cliWith(
@@ -225,7 +207,6 @@ describe('command line', () => {
   });
 
   describe('init offers what this machine and project need', () => {
-    onWasmOnly();
     /** A parser the fake registry serves: the smallest thing that is a WebAssembly module. */
     const WASM = new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]);
     const served: string[] = [];
@@ -275,14 +256,15 @@ describe('command line', () => {
       expect(served).toEqual([]);
       expect(ran.out).toContain('encoder: not installed');
       expect(ran.out).toContain('anvesa model use');
-      expect(ran.out).toContain('parser python: 1 files not indexed');
-      expect(ran.out).toContain('anvesa grammar install python --user --download');
+      // Python is parsed natively: there is no parser to fetch.
+      expect(ran.out).not.toContain('parser python');
     });
 
     test('it ends with model use: the whole list, and which one this machine suits', async () => {
       const { root, home, models } = pythonProject();
-      // Parsers, then the skill, then the encoder: the model is chosen once the rest is in place.
-      const dialogue = scripted(['n', 'n', 's']);
+      // The skill, then the encoder: the model is chosen once the rest is in place. Built-in
+      // languages are parsed natively, so no parser download is offered.
+      const dialogue = scripted(['n', 's']);
       const ran = await cliWith(
         { grammars: { home }, fetch: fakeFetch, prompt: dialogue.prompt },
         root,
@@ -296,18 +278,18 @@ describe('command line', () => {
         expect(ran.err).toContain(id);
       }
       expect(ran.err).toContain('recommended');
-      expect(dialogue.asked[0]).toContain('Download parsers');
-      expect(dialogue.asked[1]).toContain('anvesa skill');
-      expect(dialogue.asked[2]).toContain('Use which?');
-      expect(dialogue.asked[2]).toContain('Enter = anvesa-code');
+      expect(dialogue.asked.some((question) => question.includes('Download parsers'))).toBe(false);
+      expect(dialogue.asked[0]).toContain('anvesa skill');
+      expect(dialogue.asked[1]).toContain('Use which?');
+      expect(dialogue.asked[1]).toContain('Enter = anvesa-code');
       expect(ran.out).toContain('skipped at your request');
     });
 
     test('Enter takes the recommended encoder, and a no to its download skips, never fails', async () => {
       const { root, home, models } = pythonProject();
       served.length = 0;
-      // Parsers no, skill no, Enter for the recommended encoder, then no to downloading it.
-      const dialogue = scripted(['n', 'n', '', 'n']);
+      // Skill no, Enter for the recommended encoder, then no to downloading it.
+      const dialogue = scripted(['n', '', 'n']);
       const ran = await cliWith(
         { grammars: { home }, fetch: fakeFetch, prompt: dialogue.prompt },
         root,
@@ -317,74 +299,10 @@ describe('command line', () => {
       );
       expect(ran.code).toBe(0);
       expect(served).toEqual([]);
-      const recommended = /Enter = (\S+),/.exec(dialogue.asked[2] ?? '')?.[1];
+      const recommended = /Enter = (\S+),/.exec(dialogue.asked[1] ?? '')?.[1];
       expect(recommended).toStartWith('anvesa-code-');
-      expect(dialogue.asked[3]).toContain(`${recommended} is not installed`);
+      expect(dialogue.asked[2]).toContain(`${recommended} is not installed`);
       expect(ran.out).toContain(`encoder: ${recommended} not downloaded; later: anvesa model use`);
-    });
-
-    test('a parser picked from the list is downloaded with progress, and works afterwards', async () => {
-      const { root, home, models } = pythonProject();
-      served.length = 0;
-      const dialogue = scripted(['python', 'n', 's']);
-      const ran = await cliWith(
-        { grammars: { home }, fetch: fakeFetch, prompt: dialogue.prompt },
-        root,
-        'init',
-        '--models',
-        models,
-      );
-      expect(ran.code).toBe(0);
-      expect(served).toEqual([
-        'https://unpkg.com/tree-sitter-python@latest/tree-sitter-python.wasm',
-      ]);
-      expect(ran.err).toContain('python parser');
-      expect(ran.err).toMatch(/100%/);
-      expect(ran.out).toContain('parser python: installed');
-      expect(existsSync(join(home, 'grammars', 'tree-sitter-python.wasm'))).toBe(true);
-      const listed = json(await cliWith({ grammars: { home } }, root, 'grammar', 'list', '--json'));
-      // biome-ignore lint/suspicious/noExplicitAny: asserting a JSON shape
-      expect(listed.find((row: any) => row.language === 'python').state).toBe('ready');
-    });
-
-    test('a list of languages downloads only those; --no-network downloads nothing and says so', async () => {
-      const { root, home, models } = pythonProject();
-      served.length = 0;
-      const none = await cliWith(
-        { grammars: { home }, fetch: fakeFetch, prompt: scripted(['y', 'n', 's']).prompt },
-        root,
-        'init',
-        '--models',
-        models,
-        '--no-network',
-      );
-      expect(served).toEqual([]);
-      expect(none.out).toContain('network use is off');
-
-      const other = await cliWith(
-        { grammars: { home }, fetch: fakeFetch, prompt: scripted(['ruby', 'n', 's']).prompt },
-        root,
-        'init',
-        '--models',
-        models,
-      );
-      expect(served).toEqual([]);
-      expect(other.out).toContain('parser python: 1 files not indexed');
-    });
-
-    test('a failed download is reported, not hidden, and does not stop init', async () => {
-      const { root, home, models } = pythonProject();
-      const broken = (async () => new Response('nope', { status: 503 })) as unknown as typeof fetch;
-      const ran = await cliWith(
-        { grammars: { home }, fetch: broken, prompt: scripted(['y', 'n', 's']).prompt },
-        root,
-        'init',
-        '--models',
-        models,
-      );
-      expect(ran.code).toBe(0);
-      expect(ran.out).toContain('parser python: download failed');
-      expect(ran.out).toContain('503');
     });
 
     test('--model must be a built-in encoder or one installed here', async () => {
@@ -1405,67 +1323,66 @@ describe('command line', () => {
 });
 
 describe('native grammars', () => {
-  test.skipIf(!nativeLanguageKeys().has('python'))(
-    'a language compiled into the addon is ready without any wasm file',
-    async () => {
-      const root = mkdtempSync(join(tmpdir(), 'anvesa-native-'));
-      const listed = await cliWith(
-        { grammars: { npmFrom: import.meta.filename, home: join(root, 'home') } },
-        root,
-        'grammar',
-        'list',
-        '--json',
-      );
-      expect(listed.code).toBe(0);
-      const rows = json(listed) as {
-        language: string;
-        state: string;
-        detail: string;
-        mapped?: boolean;
-      }[];
-      for (const language of ['python', 'go', 'rust', 'java', 'php', 'ruby', 'cpp']) {
-        expect(rows.find((row) => row.language === language)).toMatchObject({
-          state: 'ready',
-          detail: 'native (compiled into the addon)',
-          mapped: true,
-        });
-      }
-      // Compiled in, and parseable, but nothing turns its parses into outlines yet: say so
-      // rather than claiming it can be indexed.
-      expect(rows.find((row) => row.language === 'csharp')).toMatchObject({
+  test('a language compiled into the addon is ready without any wasm file', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'anvesa-native-'));
+    const listed = await cliWith(
+      { grammars: { npmFrom: import.meta.filename, home: join(root, 'home') } },
+      root,
+      'grammar',
+      'list',
+      '--json',
+    );
+    expect(listed.code).toBe(0);
+    const rows = json(listed) as {
+      language: string;
+      state: string;
+      detail: string;
+      mapped?: boolean;
+    }[];
+    for (const language of ['python', 'go', 'rust', 'java', 'php', 'ruby', 'cpp']) {
+      expect(rows.find((row) => row.language === language)).toMatchObject({
         state: 'ready',
         detail: 'native (compiled into the addon)',
         mapped: true,
       });
+    }
+    // Compiled in, and parseable, but nothing turns its parses into outlines yet: say so
+    // rather than claiming it can be indexed.
+    expect(rows.find((row) => row.language === 'csharp')).toMatchObject({
+      state: 'ready',
+      detail: 'native (compiled into the addon)',
+      mapped: true,
+    });
 
-      const rendered = await cliWith(
-        { grammars: { npmFrom: import.meta.filename, home: join(root, 'home') } },
-        root,
-        'grammar',
-        'list',
-      );
-      expect(rendered.out).toContain('* python');
-      expect(rendered.out).toContain('no structural mapping: cannot be indexed');
-      expect(rendered.out).toContain('* csharp');
-      rmSync(root, { recursive: true, force: true });
-    },
-  );
+    const rendered = await cliWith(
+      { grammars: { npmFrom: import.meta.filename, home: join(root, 'home') } },
+      root,
+      'grammar',
+      'list',
+    );
+    expect(rendered.out).toContain('* python');
+    expect(rendered.out).toContain('no structural mapping: cannot be indexed');
+    expect(rendered.out).toContain('* csharp');
+    rmSync(root, { recursive: true, force: true });
+  });
 });
 
 describe('grammars', () => {
-  onWasmOnly();
   const wasm = Bun.resolveSync(
     'tree-sitter-typescript/tree-sitter-typescript.wasm',
     import.meta.dir,
   );
 
-  test('a grammar is missing, installed offline from a file, then ready and pinned', async () => {
+  test('a built-in language is native, and its wasm grammar can still be installed and pinned', async () => {
     const root = makeProject();
     const own = { grammars: { home: join(root, 'home') } };
     const before = await cliWith(own, root, 'grammar', 'list', '--json');
     // biome-ignore lint/suspicious/noExplicitAny: asserting a JSON shape
     const row = (ran: Ran) => json(ran).find((r: any) => r.language === 'typescript');
-    expect(row(before).state).toBe('missing');
+    expect(row(before)).toMatchObject({
+      state: 'ready',
+      detail: 'native (compiled into the addon)',
+    });
 
     const installed = await cliWith(own, root, 'grammar', 'install', 'typescript', '--from', wasm);
     expect(installed.code).toBe(0);
@@ -1473,9 +1390,12 @@ describe('grammars', () => {
     expect(existsSync(join(root, '.anvesa/grammars/tree-sitter-typescript.wasm'))).toBe(true);
     expect(existsSync(join(root, '.anvesa/grammars.lock.json'))).toBe(true);
 
+    // The wasm grammar serves only `services.withTree`; parsing stays native.
     const after = await cliWith(own, root, 'grammar', 'list', '--json');
-    expect(row(after)).toMatchObject({ state: 'ready' });
-    expect(row(after).detail).toContain('checksum locked');
+    expect(row(after)).toMatchObject({
+      state: 'ready',
+      detail: 'native (compiled into the addon)',
+    });
   });
 
   test('an install with no source and no permission to download is a usage error', async () => {

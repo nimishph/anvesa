@@ -62,6 +62,101 @@ function decode<Row extends Record<string, unknown> | unknown[]>(rows: NativeRow
   return decoded;
 }
 
+/**
+ * One indexed file and its facts, as `anvesa-store`'s `write_file` takes them: every value already in
+ * the form its column holds (a call's receiver name, an import's bindings as JSON text).
+ */
+export interface FileWrite {
+  readonly path: string;
+  readonly language: string;
+  readonly packageRoot: string | null;
+  readonly repo: string;
+  readonly size: number;
+  readonly mtimeMs: number;
+  readonly contentHash: string;
+  readonly hasSyntaxErrors: boolean;
+  readonly importsSupported: boolean;
+  readonly unnamedCalls: number;
+  readonly computedImports: number;
+  readonly symbols: readonly {
+    readonly id: string;
+    readonly name: string;
+    readonly baseName: string;
+    readonly kind: string;
+    readonly parentId: string | null;
+    readonly exported: boolean | null;
+    readonly startLine: number;
+    readonly endLine: number;
+    readonly signature: string | null;
+    readonly params: string | null;
+    readonly doc: string | null;
+    readonly aliasOf: string | null;
+  }[];
+  readonly calls: readonly {
+    readonly from: string | null;
+    readonly name: string;
+    readonly receiverKind: string | null;
+    readonly receiverName: string | null;
+    readonly kind: string;
+    readonly line: number;
+  }[];
+  readonly imports: readonly {
+    readonly specifier: string;
+    readonly kind: string;
+    readonly relative: boolean;
+    readonly typeOnly: boolean;
+    readonly bindings: string;
+    readonly line: number;
+  }[];
+  readonly exports: readonly {
+    readonly name: string;
+    readonly local: string;
+    readonly line: number;
+  }[];
+  readonly types: readonly {
+    readonly scope: string;
+    readonly name: string;
+    readonly type: string;
+    readonly origin: string;
+  }[];
+  readonly wexpr: { readonly formatVersion: number; readonly text: string } | null;
+}
+
+/** An edge as `write_edges` takes it: `lines` already JSON text. */
+export interface EdgeWrite {
+  readonly from: string;
+  readonly to: string;
+  readonly kind: string;
+  readonly confidence: string;
+  readonly lines: string | null;
+}
+
+/** A corpus record as `write_corpus_records` takes it: `attrs` already JSON text. */
+export interface CorpusRecordWrite {
+  readonly corpus: string;
+  readonly id: string;
+  readonly path: string;
+  readonly attrs: string;
+  readonly text: string | null;
+}
+
+/**
+ * A source's cards as `write_source` takes them, without the vectors, which travel as bytes: card
+ * `i`'s vector is `dims` floats from `i * dims`. `newDims` is set when this write fixes the
+ * channel and model's dimensions. Each card and quarantine entry is JSON text.
+ */
+export interface SourceWrite {
+  readonly channel: string;
+  readonly path: string;
+  readonly model: string;
+  readonly contentHash: string;
+  readonly transformerVersion: string;
+  readonly dims: number;
+  readonly newDims: number | null;
+  readonly cards: readonly { readonly id: string; readonly group: string; readonly card: string }[];
+  readonly quarantined: readonly string[];
+}
+
 interface NativeConnection {
   readonly backup: NativeBackup | null;
   readonly schemaVersion: number;
@@ -72,6 +167,11 @@ interface NativeConnection {
   get(sql: string, params: readonly SQLQueryBindings[]): NativeRows;
   all(sql: string, params: readonly SQLQueryBindings[]): NativeRows;
   values(sql: string, params: readonly SQLQueryBindings[]): NativeRows;
+  writeFile(file: string): void;
+  clearFile(path: string): boolean;
+  writeEdges(sourcePath: string, edges: string): void;
+  writeCorpusRecords(records: string): void;
+  writeSource(source: string, vectors: Uint8Array): void;
   each(
     sql: string,
     params: readonly SQLQueryBindings[],
@@ -327,6 +427,31 @@ export class Database {
   /** Run every statement in `sql`, binding nothing. */
   exec(sql: string): void {
     call(() => this.#connection.exec(sql));
+  }
+
+  /** Replace one file's rows in one call into Rust. Run it inside a transaction. */
+  writeFile(file: FileWrite): void {
+    call(() => this.#connection.writeFile(JSON.stringify(file)));
+  }
+
+  /** Remove everything held for `path`, indexed or quarantined; says whether anything was. */
+  clearFile(path: string): boolean {
+    return call(() => this.#connection.clearFile(path));
+  }
+
+  /** Replace the edges found in `sourcePath`, in one call into Rust. Run it inside a transaction. */
+  writeEdges(sourcePath: string, edges: readonly EdgeWrite[]): void {
+    call(() => this.#connection.writeEdges(sourcePath, JSON.stringify(edges)));
+  }
+
+  /** Insert or update corpus records, keyed by corpus and id, in one call into Rust. */
+  writeCorpusRecords(records: readonly CorpusRecordWrite[]): void {
+    call(() => this.#connection.writeCorpusRecords(JSON.stringify(records)));
+  }
+
+  /** Replace a source's cards and their vectors in one call into Rust. Run it inside a transaction. */
+  writeSource(source: SourceWrite, vectors: Uint8Array): void {
+    call(() => this.#connection.writeSource(JSON.stringify(source), vectors));
   }
 
   prepare(sql: string): Statement {

@@ -4,9 +4,9 @@ import {
   collapseKey,
   DimensionMismatchError,
   dot,
-  loadRustDense,
   normalize,
   type QuarantinedCard,
+  requireRustDense,
   type ScoredId,
   type SearchHit,
   type SearchOptions,
@@ -76,73 +76,30 @@ export class SqliteVectorStore implements VectorStore {
         }
       }
 
-      statement(db, 'DELETE FROM vector_sources WHERE channel = ? AND path = ?').run(
-        update.channel,
-        update.path,
-      );
-      statement(
-        db,
-        `INSERT INTO vector_sources
-           (channel, path, model, content_hash, transformer_version, cards, quarantined)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      ).run(
-        update.channel,
-        update.path,
-        update.model,
-        update.contentHash,
-        update.transformerVersion,
-        prepared.length,
-        update.quarantined.length,
-      );
-      if (known === undefined && first !== undefined) {
-        statement(db, 'INSERT INTO vector_dims (channel, model, dims) VALUES (?, ?, ?)').run(
-          update.channel,
-          update.model,
-          first,
-        );
-      }
-
-      const insertCard = statement(
-        db,
-        `INSERT INTO cards (channel, id, path, model, group_key, card)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-      );
-      const insertVector = statement(
-        db,
-        `INSERT INTO card_vectors (channel, id, model, group_key, dims, vector)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-      );
-      // Prepared and finalised here, not cached: on bun 1.3 this cached statement, left unrun for
-      // a source with no cards, kept the database file locked and the strict close failed.
-      const insertRaw = db.prepare(
-        'INSERT OR REPLACE INTO card_vectors_raw (channel, id, vector) VALUES (?, ?, ?)',
-      );
-      try {
-        for (const { card, unit } of prepared) {
-          const group = collapseKey(card);
-          insertCard.run(
-            update.channel,
-            card.id,
-            update.path,
-            update.model,
-            group,
-            JSON.stringify(card),
-          );
-          const blob = Buffer.from(unit.buffer, unit.byteOffset, unit.byteLength);
-          insertVector.run(update.channel, card.id, update.model, group, unit.length, blob);
-          insertRaw.run(update.channel, card.id, blob);
-        }
-      } finally {
-        insertRaw.finalize();
-      }
-
-      const insertQuarantine = statement(
-        db,
-        'INSERT INTO card_quarantine (channel, path, seq, entry) VALUES (?, ?, ?, ?)',
-      );
-      update.quarantined.forEach((entry, seq) => {
-        insertQuarantine.run(update.channel, update.path, seq, JSON.stringify(entry));
+      // Every vector back to back, so they cross into Rust as one buffer.
+      const dims = expected ?? 0;
+      const vectors = new Float32Array(prepared.length * dims);
+      prepared.forEach(({ unit }, at) => {
+        vectors.set(unit, at * dims);
       });
+      db.writeSource(
+        {
+          channel: update.channel,
+          path: update.path,
+          model: update.model,
+          contentHash: update.contentHash,
+          transformerVersion: update.transformerVersion,
+          dims,
+          newDims: known === undefined && first !== undefined ? first : null,
+          cards: prepared.map(({ card }) => ({
+            id: card.id,
+            group: collapseKey(card),
+            card: JSON.stringify(card),
+          })),
+          quarantined: update.quarantined.map((entry) => JSON.stringify(entry)),
+        },
+        new Uint8Array(vectors.buffer, vectors.byteOffset, vectors.byteLength),
+      );
     });
   }
 
@@ -221,14 +178,13 @@ export class SqliteVectorStore implements VectorStore {
 
   /**
    * The same scan in the native addon, which reads the file on its own read-only connection so no
-   * row crosses into JavaScript. `undefined` when it cannot stand in for {@link #scan}: no addon (or
-   * one built before the scan existed), Linux or macOS (see below), an in-memory database it
+   * row crosses into JavaScript. `undefined` when it cannot stand in for {@link #scan}: Linux or
+   * macOS (see below), an in-memory database it
    * cannot see, writes still grouped in an open transaction, a `filter` that only JavaScript can
    * run, or a file it could not open or read. It ranks exactly as `#scan` does, and
    * refuses a corrupt vector and an expired deadline the same way.
    */
   #scanNative(unit: Float32Array, options: SearchOptions): Scored[] | undefined {
-    const native = loadRustDense();
     const path = this.#database.path;
     // Grouped writes are not committed yet, so another connection would not see them. And only on
     // Windows: the addon links its own copy of SQLite, and on Linux and macOS a file's locks belong
@@ -236,21 +192,21 @@ export class SqliteVectorStore implements VectorStore {
     // (SQLite's "multiple copies of SQLite in one application"). Windows locks per handle.
     if (
       process.platform !== 'win32' ||
-      !native?.scanVectorsNative ||
       options.filter ||
       path === MEMORY_DATABASE ||
       this.#database.grouping
     ) {
       return undefined;
     }
+    const native = requireRustDense('search the vector store');
     options.deadline?.throwIfExpired('search the vector store');
     const remaining = options.deadline?.remainingMs() ?? null;
     if (!this.#nativeOpened) {
       // The addon keeps a connection to the file between searches; it goes when this one does.
       this.#nativeOpened = true;
-      this.#database.onClose(() => native.releaseVectorScan?.(path));
+      this.#database.onClose(() => native.releaseVectorScan(path));
     }
-    let result: ReturnType<NonNullable<typeof native.scanVectorsNative>>;
+    let result: ReturnType<typeof native.scanVectorsNative>;
     try {
       result = native.scanVectorsNative(
         path,

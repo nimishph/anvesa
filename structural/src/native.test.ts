@@ -2,14 +2,24 @@ import { afterAll, describe, expect, test } from 'bun:test';
 import { npmPackageSource, SyntaxRuntime } from '@cntxt-labs/anvesa-syntax';
 import { StructuralEngine } from './engine.ts';
 import { builtinMappings, type LanguageMapping, MappingRegistry } from './mapping.ts';
-import { encodeNative, encodeNativeBatch, isNativeOutlineAvailable } from './native.ts';
+import { encodeNative, encodeNativeBatch } from './native.ts';
 import type { WNode } from './node.ts';
 import { outlineSymbols } from './symbols.ts';
 import { inspectTopology } from './training.ts';
 
 const runtime = new SyntaxRuntime({ sources: [npmPackageSource(import.meta.filename)] });
-// The reference: web-tree-sitter, never the addon.
-const engine = new StructuralEngine({ runtime, mappings: new MappingRegistry(), native: false });
+const engine = new StructuralEngine({ runtime, mappings: new MappingRegistry() });
+
+/**
+ * The reference outline: parsed on web-tree-sitter and encoded in TypeScript, which is what
+ * `withEncoded` does for every language. `encode` parses a built-in language natively.
+ */
+const onWasm = (
+  own: StructuralEngine,
+  source: string,
+  language: string,
+  options: { path?: string; docs?: boolean; positions?: boolean } = {},
+) => own.withEncoded(source, { language }, options, (_tree, file) => file);
 afterAll(async () => {
   await runtime.dispose();
 });
@@ -105,6 +115,16 @@ export default class Runner {
   start() { this.#count += 1; return this.#count; }
 }
 
+class Timed extends Runner {}
+const Mixed = (Base) => class extends mix(Base) { tag() {} };
+
+function Todo(title) { this.title = title; }
+Todo.prototype.toggle = function () { return !this.done; };
+exports.run = (task) => task();
+const toggle = function (todo) { return todo; };
+(function setup() { return 1; })();
+this.skip = function () {};
+
 module.exports = { make };
 `,
   go: `package main
@@ -163,14 +183,22 @@ fn main() {
 `,
 };
 
-describe.skipIf(!isNativeOutlineAvailable())(
-  'native outlines match web-tree-sitter outlines',
-  () => {
-    for (const [language, source] of Object.entries(FIXTURES)) {
-      test(`${language}: the same outline, node for node, and the same symbols`, async () => {
+/**
+ * Languages where the native encoder is ahead of the web-tree-sitter one on purpose (outline
+ * format 5: one node per declared name, destructured names, block scope, class fields and static
+ * blocks, member modifiers). The JavaScript family is built-in and parsed natively only, so the
+ * TypeScript encoder is not kept in step for it; `outline.rs` tests cover the difference.
+ */
+const NATIVE_AHEAD: ReadonlySet<string> = new Set(['typescript', 'javascript']);
+
+describe('native outlines match web-tree-sitter outlines', () => {
+  for (const [language, source] of Object.entries(FIXTURES)) {
+    test.skipIf(NATIVE_AHEAD.has(language))(
+      `${language}: the same outline, node for node, and the same symbols`,
+      async () => {
         const mapping = mappingFor(language);
         const options = { path: `fixture.${language}`, docs: true, positions: true };
-        const wasm = await engine.encode(source, { language }, options);
+        const wasm = await onWasm(engine, source, language, options);
         const native = encodeNative(source, language, mapping, options);
         expect(native).toBeDefined();
         if (!native) return;
@@ -193,68 +221,60 @@ describe.skipIf(!isNativeOutlineAvailable())(
           aliasOf: symbol.aliasOf ?? null,
         }));
         expect(native.symbols).toEqual(expected);
-      });
-    }
+      },
+    );
+  }
 
-    test('a trained mapping is honoured: what it maps changes the native outline the same way', async () => {
-      const base = mappingFor('python');
-      const trained = {
-        ...base,
-        nodeTypeMap: { ...base.nodeTypeMap, yield: 'yield', with_statement: 'with' },
-      };
-      const source = 'def gen():\n    yield 1\n    with x:\n        pass\n';
-      const own = new StructuralEngine({
-        runtime,
-        native: false,
-        mappings: (() => {
-          const registry = new MappingRegistry();
-          registry.override(trained, { languages: ['python'] });
-          return registry;
-        })(),
-      });
-      const wasm = await own.encode(source, { language: 'python' });
-      const native = encodeNative(source, 'python', trained);
-      expect(plain(native?.root as WNode)).toEqual(plain(wasm.root));
-      const tags = (native?.root.children[0]?.children ?? []).map((child) => child.tag);
-      expect(tags).toEqual(['yield', 'with']);
+  test('a trained mapping is honoured: what it maps changes the native outline the same way', async () => {
+    const base = mappingFor('python');
+    const trained = {
+      ...base,
+      nodeTypeMap: { ...base.nodeTypeMap, yield: 'yield', with_statement: 'with' },
+    };
+    const source = 'def gen():\n    yield 1\n    with x:\n        pass\n';
+    const own = new StructuralEngine({
+      runtime,
+      mappings: (() => {
+        const registry = new MappingRegistry();
+        registry.override(trained, { languages: ['python'] });
+        return registry;
+      })(),
     });
+    const wasm = await onWasm(own, source, 'python');
+    const native = encodeNative(source, 'python', trained);
+    expect(plain(native?.root as WNode)).toEqual(plain(wasm.root));
+    const tags = (native?.root.children[0]?.children ?? []).map((child) => child.tag);
+    expect(tags).toEqual(['yield', 'with']);
+  });
 
-    test('a batch encodes every file it can, and says which it cannot', () => {
-      const results = encodeNativeBatch(
-        [
-          { path: 'a.py', language: 'python', source: 'def a():\n    return 1\n' },
-          { path: 'b.ts', language: 'typescript', source: 'function b() {}\n' },
-          { path: 'c.rb', language: 'ruby', source: 'def c; end\n' },
-        ],
-        { python: mappingFor('python'), typescript: mappingFor('typescript') },
-      );
-      expect(results?.map((r) => r?.symbols.map((s) => s.name))).toEqual([['a'], ['b'], undefined]);
-      expect(results?.[0]?.root.attrs.get('path')).toBe('a.py');
-    });
+  test('a batch encodes every file it can, and says which it cannot', () => {
+    const results = encodeNativeBatch(
+      [
+        { path: 'a.py', language: 'python', source: 'def a():\n    return 1\n' },
+        { path: 'b.ts', language: 'typescript', source: 'function b() {}\n' },
+        { path: 'c.rb', language: 'ruby', source: 'def c; end\n' },
+      ],
+      { python: mappingFor('python'), typescript: mappingFor('typescript') },
+    );
+    expect(results?.map((r) => r?.symbols.map((s) => s.name))).toEqual([['a'], ['b'], undefined]);
+    expect(results?.[0]?.root.attrs.get('path')).toBe('a.py');
+  });
 
-    test('node-type statistics for training match, first-seen order included', async () => {
-      const content = FIXTURES.python as string;
-      const samples = [
-        { path: 'a.py', content },
-        { path: 'b.py', content: `${content}\nbroken(:\n` },
-      ];
-      const wasm = await inspectTopology(runtime, 'python', samples, { native: false });
-      const native = await inspectTopology(runtime, 'python', samples);
-      const plain = (topology: typeof wasm) => ({
-        ...topology,
-        types: [...topology.types].map(([type, stats]) => [
-          type,
-          {
-            ...stats,
-            fields: [...stats.fields].map(([field, counts]) => [field, [...counts]]),
-            parents: [...stats.parents],
-            ancestors: [...stats.ancestors],
-            children: [...stats.children],
-          },
-        ]),
-      });
-      expect(plain(native)).toEqual(plain(wasm));
-      expect(native.withSyntaxErrors).toEqual(['b.py']);
-    });
-  },
-);
+  test('node-type statistics for training are gathered natively, syntax errors noted', async () => {
+    const content = FIXTURES.python as string;
+    const samples = [
+      { path: 'a.py', content },
+      {
+        path: 'b.py',
+        content: `${content}
+broken(:
+`,
+      },
+    ];
+    const topology = await inspectTopology(runtime, 'python', samples);
+    expect(topology.nodes).toBeGreaterThan(0);
+    expect(topology.types.get('function_definition')?.count).toBeGreaterThan(0);
+    expect(topology.types.get('function_definition')?.fields.has('name')).toBe(true);
+    expect(topology.withSyntaxErrors).toEqual(['b.py']);
+  });
+});

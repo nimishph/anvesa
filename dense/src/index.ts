@@ -52,10 +52,9 @@ export type {
 } from './rust-bridge.ts';
 export {
   isRustDenseAvailable,
-  isRustDenseEnabled,
   loadRustDense,
+  requireRustDense,
   rustDenseBindingCandidates,
-  setRustDenseEnabled,
 } from './rust-bridge.ts';
 export type { Scaffold, ScaffoldFile, ScaffoldTemplate } from './scaffold.ts';
 export { scaffoldChannel } from './scaffold.ts';

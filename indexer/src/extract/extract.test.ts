@@ -2,7 +2,6 @@ import { afterAll, describe, expect, test } from 'bun:test';
 import { Deadline, OperationAbortedError } from '@cntxt-labs/anvesa-core';
 import { disposeExtractors, makeExtractor } from '../test-support.ts';
 import type { CallFact, FileFacts, ImportFact } from './facts.ts';
-import { importCollectorFor } from './imports.ts';
 
 const extractor = makeExtractor();
 afterAll(disposeExtractors);
@@ -304,11 +303,11 @@ from m import *
 });
 
 describe('languages and damage', () => {
-  test('a language whose imports are not understood has no collector, so callers can say so', () => {
-    expect(importCollectorFor('go')).toBeUndefined();
-    expect(importCollectorFor('python')).toBeDefined();
-    expect(importCollectorFor('php')).toBeDefined();
-    expect(importCollectorFor('tsx')).toBeDefined();
+  test('a language whose imports are not understood is flagged, so callers can say so', async () => {
+    expect((await facts('a.go', 'package a')).importsSupported).toBe(false);
+    expect((await facts('a.py', 'import os')).importsSupported).toBe(true);
+    expect((await facts('a.php', '<?php use A\\B;')).importsSupported).toBe(true);
+    expect((await facts('a.tsx', 'import "a";')).importsSupported).toBe(true);
   });
 
   test('a file with a syntax error still yields the facts of its parseable parts', async () => {

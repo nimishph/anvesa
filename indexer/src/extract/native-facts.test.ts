@@ -1,27 +1,11 @@
 import { afterAll, describe, expect, test } from 'bun:test';
-import { existsSync } from 'node:fs';
-import { join } from 'node:path';
-import { isNativeLanguage, StructuralEngine } from '@cntxt-labs/anvesa-structural';
-import { directorySource, npmPackageSource, SyntaxRuntime } from '@cntxt-labs/anvesa-syntax';
+import { StructuralEngine } from '@cntxt-labs/anvesa-structural';
+import { npmPackageSource, SyntaxRuntime } from '@cntxt-labs/anvesa-syntax';
 import { FactExtractor } from './extract.ts';
 
-/** PHP's grammar is installed per machine; the rest come with the packages. */
-const localGrammars = join(import.meta.dir, '../../../.anvesa/grammars');
-const runtime = new SyntaxRuntime({
-  sources: [
-    npmPackageSource(import.meta.filename),
-    ...(existsSync(localGrammars) ? [directorySource('local', localGrammars)] : []),
-  ],
-});
+const runtime = new SyntaxRuntime({ sources: [npmPackageSource(import.meta.filename)] });
 afterAll(() => runtime.dispose());
-/** The reference parses on web-tree-sitter, so a language needs its wasm grammar to be compared. */
-const referenceReady = new Set(
-  (await runtime.status())
-    .filter((entry) => entry.grammar.state === 'ready')
-    .map((entry) => entry.language.key),
-);
 
-const onWasm = new FactExtractor(new StructuralEngine({ runtime, native: false }));
 const native = new FactExtractor(new StructuralEngine({ runtime }));
 
 /** JSON drops what is undefined, as the index store does. */
@@ -126,21 +110,15 @@ function make(Buyer $buyer): Shop|Thing { return new Shop(); }
 `,
 };
 
-describe('native facts match web-tree-sitter facts', () => {
+describe('native facts', () => {
   for (const [path, source] of Object.entries(FIXTURES)) {
-    const language = runtime.registry.forPath(path)?.key ?? '';
-    test.skipIf(!isNativeLanguage(language) || !referenceReady.has(language))(
-      `${path}: symbols, calls, imports, exports and types`,
-      async () => {
-        const expected = await onWasm.extractWithStructure(path, source);
-        const actual = await native.extractWithStructure(path, source);
-        expect(stored(actual.facts)).toEqual(stored(expected.facts));
-        expect(actual.wexpr).toBe(expected.wexpr);
-        // The fixtures are meant to exercise every collector, not just agree on nothing.
-        expect(actual.facts.symbols.length).toBeGreaterThan(0);
-        expect(actual.facts.calls.length).toBeGreaterThan(0);
-      },
-    );
+    test(`${path}: symbols, calls, imports, exports and types`, async () => {
+      const extracted = await native.extractWithStructure(path, source);
+      // The fixtures are meant to exercise every collector, not just agree on nothing.
+      expect(extracted.facts.symbols.length).toBeGreaterThan(0);
+      expect(extracted.facts.calls.length).toBeGreaterThan(0);
+      expect(extracted.wexpr.length).toBeGreaterThan(0);
+    });
   }
 });
 
@@ -175,15 +153,5 @@ describe('extracting many files at once', () => {
       expect(stored(outcome.extracted.facts)).toEqual(stored(alone?.facts));
       expect(outcome.extracted.wexpr).toBe(alone?.wexpr ?? '');
     }
-  });
-
-  test('on web-tree-sitter alone, file by file, the answers are the same', async () => {
-    const [file] = Object.entries(FIXTURES).map(([path, source]) => ({ path, source }));
-    if (!file) return;
-    const [first] = await onWasm.extractManyWithStructure([file]);
-    const alone = await onWasm.extractWithStructure(file.path, file.source);
-    expect(first && 'extracted' in first ? stored(first.extracted.facts) : undefined).toEqual(
-      stored(alone.facts),
-    );
   });
 });

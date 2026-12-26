@@ -1,6 +1,8 @@
-// Boundaries for the medha packages. The graph is one-way:
-// cli -> retriever -> indexer -> dense -> structural -> syntax -> core. Cross-package imports must go through a
-// package's public entry point (src/index.ts), never into its internals.
+// Boundaries for the anvesa packages. The intended shape is cli (ts) -> sdk (ts) -> core (rust):
+// the front ends (cli, ui) reach the engine only through retriever, the SDK. Below it the graph is
+// one-way: retriever -> indexer -> dense -> structural -> syntax -> core, with the Rust engine behind
+// the native addon. Cross-package imports must go through a package's public entry point
+// (src/index.ts), never into its internals.
 
 /** package -> the only workspace packages it may import. */
 const ALLOWED = {
@@ -13,7 +15,10 @@ const ALLOWED = {
   // the interfaces above.
   embedder: ['core', 'dense'],
   retriever: ['core', 'syntax', 'structural', 'dense', 'indexer', 'embedder'],
-  cli: ['core', 'retriever'],
+  // The dashboard: a front end like cli, so it sees the engine only through the SDK.
+  ui: ['core', 'retriever'],
+  // Hosts the dashboard (`anvesa ui`, and the MCP server's ui tool) as well as the SDK.
+  cli: ['core', 'retriever', 'ui'],
   // Measures the others; nothing may depend on it.
   eval: ['core', 'syntax', 'structural', 'dense', 'indexer', 'retriever'],
 };

@@ -13,6 +13,7 @@
   <link rel="stylesheet" href="css/graph.css">
   <link rel="stylesheet" href="css/status.css">
   <link rel="stylesheet" href="css/settings.css">
+  <link rel="stylesheet" href="css/structure.css">
 </head>
 <body>
 
@@ -61,6 +62,16 @@
           <line x1="15.41" y1="6.51" x2="8.59" y2="10.49"></line>
         </svg>
         Code Graph
+      </button>
+
+      <button type="button" class="nav-tab" data-view="structure">
+        <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <line x1="6" y1="3" x2="6" y2="15"></line>
+          <circle cx="18" cy="6" r="3"></circle>
+          <circle cx="6" cy="18" r="3"></circle>
+          <path d="M18 9a9 9 0 0 1-9 9"></path>
+        </svg>
+        Structure
       </button>
 
       <button type="button" class="nav-tab" data-view="wql">
@@ -127,8 +138,7 @@
               type="text" 
               id="searchQueryInput" 
               class="search-input-main" 
-              placeholder="Find code by meaning or structure (e.g. 'parse configuration', 'fuse RRF scores', '//function')..." 
-              value="parse configuration"
+              placeholder="Find code by meaning or by structure (e.g. 'toggle a todo', //class//method)"
               autocomplete="off"
               spellcheck="false"
             />
@@ -186,12 +196,11 @@
         <!-- Query Suggestion Chips -->
         <div class="query-chips-row">
           <span class="query-chip-title">Suggestions:</span>
-          <button type="button" class="query-chip" data-query="parse configuration">parse configuration</button>
-          <button type="button" class="query-chip" data-query="fuse reciprocal rank">fuse reciprocal rank</button>
-          <button type="button" class="query-chip" data-query="openSession project">openSession project</button>
-          <button type="button" class="query-chip" data-query="tree-sitter syntax runtime">syntax runtime</button>
-          <button type="button" class="query-chip" data-query="//function[@name^=&quot;parse&quot;]">//function[@name^="parse"]</button>
-          <button type="button" class="query-chip" data-query="red-team screening gate">red-team screening gate</button>
+          <button type="button" class="query-chip" data-query="//class">//class</button>
+          <button type="button" class="query-chip" data-query="//class//method">//class//method</button>
+          <button type="button" class="query-chip" data-query="//function[@async]">//function[@async]</button>
+          <button type="button" class="query-chip" data-query="//class[@extends]">//class[@extends]</button>
+          <button type="button" class="query-chip" data-query="//variable[@pattern]">//variable[@pattern]</button>
         </div>
 
         <!-- Search Meta Bar -->
@@ -276,8 +285,7 @@
                   type="text" 
                   id="graphSymbolInput" 
                   class="symbol-input" 
-                  placeholder="Focus symbol (e.g. Retriever.search, fuse, parseWql)..."
-                  value="Retriever.search"
+                  placeholder="Symbol name, then Enter (e.g. createStore, Todo.toggle)"
                 />
               </div>
 
@@ -304,7 +312,7 @@
             <!-- Node Inspector Floating Drawer -->
             <div class="node-inspector-drawer" id="nodeInspectorDrawer">
               <div class="inspector-header">
-                <span class="modal-title" id="inspectorSymbolTitle">Retriever.search</span>
+                <span class="modal-title" id="inspectorSymbolTitle"></span>
                 <button type="button" class="modal-close" id="btnInspectorClose">✕</button>
               </div>
               <div class="inspector-body">
@@ -393,6 +401,29 @@
           </div>
         </div>
 
+      </div>
+    </section>
+
+    <!-- ====================================================================
+         Structure: what the structural walk makes of a file, stage by stage
+         ==================================================================== -->
+    <section id="view-structure" class="view-section">
+      <div class="structure-container">
+        <aside class="structure-sidebar">
+          <div class="structure-sidebar-head">
+            <input type="search" id="structureFilter" class="structure-filter" placeholder="Filter files" aria-label="Filter files">
+            <div class="structure-sidebar-actions">
+              <button type="button" class="btn-secondary" id="btnStructureClones" title="Functions with the same shape across the project">Clones</button>
+              <button type="button" class="btn-secondary" id="btnStructureRefresh" title="Read the file list again">Refresh</button>
+            </div>
+          </div>
+          <div class="structure-files" id="structureFileList"></div>
+        </aside>
+        <div class="structure-main">
+          <div class="structure-header" id="structureHeader"></div>
+          <div class="structure-stage-tabs" id="structureStageTabs"></div>
+          <div class="structure-body" id="structureBody"></div>
+        </div>
       </div>
     </section>
 

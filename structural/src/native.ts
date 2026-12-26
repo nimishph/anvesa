@@ -1,8 +1,8 @@
 import {
   type FileInput,
-  loadRustSyntax,
   type NapiEncodeOptions,
   nativeLanguageKeys,
+  requireRustSyntax,
 } from '@cntxt-labs/anvesa-syntax';
 import type { EncodeStats } from './encode.ts';
 import { NativeExtractionError } from './errors.ts';
@@ -11,8 +11,9 @@ import type { WNode } from './node.ts';
 
 /**
  * Outlines built by the native addon (`crates/anvesa-syntax/src/outline.rs`) from the same
- * `LanguageMapping` the TypeScript encoder reads. Only the grammars compiled into the addon are
- * served; for anything else these return `undefined` and the caller encodes on web-tree-sitter.
+ * `LanguageMapping` the TypeScript encoder reads. Without the addon they throw. Only the grammars
+ * compiled into it are served; for anything else these return `undefined` and the caller encodes
+ * on web-tree-sitter.
  */
 
 /** A symbol as the native side reports it, with its lines rather than a node reference. */
@@ -107,21 +108,19 @@ export function isNativeLanguage(language: string): boolean {
   return nativeLanguageKeys().has(language);
 }
 
-/** Whether the loaded addon can build outlines from mappings. */
-export function isNativeOutlineAvailable(): boolean {
-  return typeof loadRustSyntax()?.encodeOutlineNative === 'function';
-}
-
-/** One file's outline, built natively; `undefined` when the addon or the grammar is not there. */
+/** One file's outline, built natively; `undefined` when the addon has no grammar for it. */
 export function encodeNative(
   source: string,
   language: string,
   mapping: LanguageMapping,
   options: NapiEncodeOptions = {},
 ): NativeEncoded | undefined {
-  const encode = loadRustSyntax()?.encodeOutlineNative;
-  if (!encode) return undefined;
-  const json = encode(source, language, mappingJsonOf(mapping), options);
+  const json = requireRustSyntax('outline a file').encodeOutlineNative(
+    source,
+    language,
+    mappingJsonOf(mapping),
+    options,
+  );
   return json === null ? undefined : fromJson(json, options.maxDepth);
 }
 
@@ -139,9 +138,12 @@ export function extractFactsNative(
   source: string,
   mapping: LanguageMapping,
 ): NativeExtracted | undefined {
-  const extract = loadRustSyntax()?.extractFactsNative;
-  if (!extract) return undefined;
-  const json = extract(path, language, source, mappingJsonOf(mapping));
+  const json = requireRustSyntax(`extract facts from ${path}`).extractFactsNative(
+    path,
+    language,
+    source,
+    mappingJsonOf(mapping),
+  );
   if (json === null) return undefined;
   return fromExtractedJson(json);
 }
@@ -157,15 +159,12 @@ export interface NativeExtractInput {
 /**
  * {@link extractFactsNative} for many files at once, on every core and away from the JavaScript
  * thread. One entry per file, in order: its facts, `undefined` where native extraction cannot serve
- * it (as `extractFactsNative` returns), or the error extracting it raised. `undefined` as a whole
- * when the addon has no such function (one built before it), so the caller goes file by file.
+ * it (as `extractFactsNative` returns), or the error extracting it raised.
  */
 export async function extractFactsNativeMany(
   files: readonly NativeExtractInput[],
-): Promise<(NativeExtracted | undefined | Error)[] | undefined> {
-  const extract = loadRustSyntax()?.extractFactsManyNative;
-  if (!extract) return undefined;
-  const outcomes = await extract(
+): Promise<(NativeExtracted | undefined | Error)[]> {
+  const outcomes = await requireRustSyntax('extract facts').extractFactsManyNative(
     files.map(({ path, language, source }) => ({ path, language, source })),
     mappingsJsonOf(files),
   );
@@ -194,16 +193,13 @@ export interface NativeIndexed {
 /**
  * {@link extractFactsNativeMany}, but each file comes back as the index keeps it: the outline is
  * printed as W-expression text natively (the same text `serializeWExpr` gives, without the
- * attributes in `omit`), so it is never rebuilt as objects here. `undefined` as a whole when the
- * addon has no such function.
+ * attributes in `omit`), so it is never rebuilt as objects here.
  */
 export async function extractForIndexNativeMany(
   files: readonly NativeExtractInput[],
   omit: readonly string[],
-): Promise<(NativeIndexed | undefined | Error)[] | undefined> {
-  const extract = loadRustSyntax()?.extractForIndexManyNative;
-  if (!extract) return undefined;
-  const outcomes = await extract(
+): Promise<(NativeIndexed | undefined | Error)[]> {
+  const outcomes = await requireRustSyntax('extract facts').extractForIndexManyNative(
     files.map(({ path, language, source }) => ({ path, language, source })),
     mappingsJsonOf(files),
     omit,
@@ -243,10 +239,8 @@ export function encodeNativeBatch(
   files: readonly FileInput[],
   mappings: Readonly<Record<string, LanguageMapping>>,
   options: Omit<NapiEncodeOptions, 'path'> = {},
-): (NativeEncoded | undefined)[] | undefined {
-  const encode = loadRustSyntax()?.encodeOutlinesBatchNative;
-  if (!encode) return undefined;
-  return encode(files, JSON.stringify(mappings), options).map((json) =>
-    json === null ? undefined : fromJson(json, options.maxDepth),
-  );
+): (NativeEncoded | undefined)[] {
+  return requireRustSyntax('outline files')
+    .encodeOutlinesBatchNative(files, JSON.stringify(mappings), options)
+    .map((json) => (json === null ? undefined : fromJson(json, options.maxDepth)));
 }

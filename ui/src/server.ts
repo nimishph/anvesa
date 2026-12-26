@@ -5,7 +5,13 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from 'node:net';
 import { extname, join, resolve } from 'node:path';
 import { InvalidArgumentError, toCodeLensError } from '@cntxt-labs/anvesa-core';
-import type { ConfigEdits, Retriever } from '@cntxt-labs/anvesa-retriever';
+import {
+  type ConfigEdits,
+  type Retriever,
+  StructureSource,
+  UnknownFileError,
+  UnwalkableFileError,
+} from '@cntxt-labs/anvesa-retriever';
 import { ASSETS } from './assets.ts';
 
 const DEFAULT_PORT = 3847;
@@ -253,6 +259,8 @@ export async function startUiServer(options: ServerOptions = {}) {
   let embedderNote: string | null = null;
   // Set once listening; no request arrives before then.
   let port = 0;
+  /** The Structure view: files parsed afresh, so it needs no index. */
+  const structure = new StructureSource(projectRoot);
 
   /**
    * No answer to give: no index is open (it failed to open, and says why), or the request left out
@@ -490,6 +498,41 @@ export async function startUiServer(options: ServerOptions = {}) {
             }
           }
           return sendJson(res, unanswered(live, 'project'));
+        }
+
+        if (pathname.startsWith('/api/structure/') && req.method === 'GET') {
+          /** A file the view cannot show is a state the page explains, not a failure. */
+          const refused = (err: unknown) =>
+            err instanceof UnknownFileError || err instanceof UnwalkableFileError
+              ? { success: false, live: true, state: 'invalid', error: err.message }
+              : failure(err, 'walk the structure');
+          try {
+            if (pathname === '/api/structure/files') {
+              const refresh = parsedUrl.searchParams.get('refresh') === '1';
+              return sendJson(res, {
+                success: true,
+                root: projectRoot,
+                files: await structure.files(refresh),
+              });
+            }
+            if (pathname === '/api/structure/file') {
+              const path = parsedUrl.searchParams.get('path') ?? '';
+              if (!path) {
+                return sendJson(res, {
+                  success: false,
+                  live: true,
+                  state: 'invalid',
+                  error: 'name a file',
+                });
+              }
+              return sendJson(res, { success: true, file: await structure.file(path) });
+            }
+            if (pathname === '/api/structure/clones') {
+              return sendJson(res, { success: true, ...(await structure.clones()) });
+            }
+          } catch (err) {
+            return sendJson(res, refused(err));
+          }
         }
 
         return sendJson(res, { error: 'Not found' }, 404);

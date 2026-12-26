@@ -160,12 +160,22 @@ function startNode(
   attach: Attach,
 ): Building {
   const attrs = new Map<string, string>();
-  const base = nameText(syntax, mapping);
+  const callable = mapping.isCallable(tag);
+  let base = nameText(syntax, mapping);
+  // A nameless callable assigned to a dotted name is named by it: `Todo.prototype.toggle = ...`.
+  const target = base === undefined && callable ? assignmentTarget(syntax) : undefined;
+  let scope = qualifier;
+  if (target !== undefined) {
+    base = target.baseName;
+    if (target.owner) scope = scope ? `${scope}.${target.owner}` : target.owner;
+  }
   if (base !== undefined) {
-    attrs.set(ATTR.name, qualifier ? `${qualifier}.${base}` : base);
+    attrs.set(ATTR.name, scope ? `${scope}.${base}` : base);
     attrs.set(ATTR.baseName, base);
   }
   attrs.set(ATTR.kind, syntax.type);
+  const superclass = superclassOf(syntax);
+  if (superclass !== undefined) attrs.set(ATTR.extends, superclass);
   if (tag === 'variable' && base !== undefined) {
     const alias = aliasTarget(syntax);
     if (alias !== undefined) attrs.set(ATTR.aliasOf, alias);
@@ -183,10 +193,75 @@ function startNode(
     attrs.set(ATTR.endIndex, String(syntax.endIndex));
   }
 
-  if (mapping.isCallable(tag)) {
-    describeCallable(syntax, attrs, base, qualifier, parentTag, shapes.get(syntax.id));
+  if (callable) {
+    describeCallable(syntax, attrs, base, scope, parentTag, shapes.get(syntax.id));
+    if (target?.prototype) attrs.set(ATTR.isMethod, 'true');
   }
   return { tag, attrs, children: [] };
+}
+
+// --- assignment targets and superclasses -------------------------------------------------------
+
+interface AssignmentTarget {
+  /** Everything before the last segment, `prototype` left out: `Todo` for `Todo.prototype.toggle`. */
+  readonly owner: string;
+  readonly baseName: string;
+  /** Assigned through a `prototype`, so a method of `owner`. */
+  readonly prototype: boolean;
+}
+
+/**
+ * What a callable is assigned to when it is the right side of an assignment to a plain dotted
+ * name: `exports.run = () => ...`, `Todo.prototype.toggle = function () {...}`. Anything else
+ * (`this.x`, `a[k]`, a call) names nothing.
+ */
+function assignmentTarget(syntax: SyntaxNode): AssignmentTarget | undefined {
+  let value = syntax;
+  let parent = syntax.parent;
+  while (parent && VALUE_WRAPPERS.has(parent.type)) {
+    value = parent;
+    parent = parent.parent;
+  }
+  if (parent?.type !== 'assignment_expression') return undefined;
+  if (parent.childForFieldName('right')?.id !== value.id) return undefined;
+  const left = parent.childForFieldName('left');
+  const segments = left ? dottedName(left) : undefined;
+  if (segments === undefined) return undefined;
+  const baseName = segments[segments.length - 1] as string;
+  const owner = segments.slice(0, -1).filter((segment) => segment !== 'prototype');
+  return {
+    owner: owner.join('.'),
+    baseName,
+    prototype: owner.length < segments.length - 1,
+  };
+}
+
+/** `a.b.c` as its segments; `undefined` for anything that is not identifiers joined by dots. */
+function dottedName(node: SyntaxNode): string[] | undefined {
+  if (node.type === 'identifier') return [node.text];
+  if (node.type !== 'member_expression') return undefined;
+  const object = node.childForFieldName('object');
+  const property = node.childForFieldName('property');
+  if (!object || property?.type !== 'property_identifier') return undefined;
+  const head = dottedName(object);
+  return head === undefined ? undefined : [...head, property.text];
+}
+
+/**
+ * What a class extends, as written: `class A extends B` gives `B`, a mixin `extends Taggable(Base)`
+ * gives `Taggable(Base)`. TypeScript wraps it in an `extends_clause`, whose type arguments are
+ * left out.
+ */
+function superclassOf(syntax: SyntaxNode): string | undefined {
+  const heritage = syntax.children.find((child) => child.type === 'class_heritage');
+  if (!heritage) return undefined;
+  const clause = heritage.namedChildren.find((child) => child.type === 'extends_clause');
+  const target = clause
+    ? (clause.childForFieldName('value') ?? clause.namedChildren[0])
+    : heritage.namedChildren.find(
+        (child) => !isComment(child.type) && child.type !== 'implements_clause',
+      );
+  return target ? target.text.replace(/\s+/g, ' ') : undefined;
 }
 
 // --- docs ---------------------------------------------------------------------------------------

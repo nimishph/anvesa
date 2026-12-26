@@ -21,6 +21,6 @@
     "forceConsistentCasingInFileNames": true,
     "resolveJsonModule": true
   },
-  "include": ["*/src", "tooling/*.ts", "tooling/stress/*.ts"],
+  "include": ["*/src", "tooling/*.ts", "tooling/stress/*.ts", "tooling/reachability/*.ts"],
   "exclude": ["node_modules"]
 }

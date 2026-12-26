@@ -23,6 +23,11 @@ const STATES = {
     title: 'No encoder is installed for plain-language search',
     action: 'Pick one with anvesa model use. WQL queries still run without one.',
   },
+  'no-embeddings': {
+    title: 'This index has no embeddings',
+    action:
+      'It was indexed with --no-embed. Index again with a model for search by meaning; WQL works now.',
+  },
   invalid: { title: 'Nothing to look up yet', action: '' },
   empty: { title: 'Nothing found', action: '' },
   error: { title: 'The index could not answer', action: '' },

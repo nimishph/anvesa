@@ -4,7 +4,7 @@
   "private": true,
   "description": "Interactive web dashboard for anvesa: hybrid search studio, visual code graph, and index monitor",
   "type": "module",
-  "main": "src/server.ts",
+  "main": "src/index.ts",
   "bin": {
     "anvesa-ui": "src/bin.ts"
   },

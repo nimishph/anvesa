@@ -8,15 +8,19 @@
 //! - `{ "kind": "closed" }` for a connection used after `close`;
 //! - `{ "kind": "parameter", "index": 0, "message": "…" }` for a value SQLite cannot bind.
 
+use anvesa_store::rusqlite::{
+    self,
+    types::{Value, ValueRef},
+    Row, Statement,
+};
 use anvesa_store::{
-    exec, sqlite_code, DatabaseError, OpenOptions, SqliteFailure, StoreDatabase, MIGRATIONS,
-    SCHEMA_VERSION,
+    clear_file, exec, sqlite_code, write_corpus_records, write_edges, write_file, write_source,
+    CorpusRecordWrite, DatabaseError, EdgeWrite, FileWrite, OpenOptions, SourceWrite,
+    SourceWriteError, SqliteFailure, StoreDatabase, MIGRATIONS, SCHEMA_VERSION,
 };
 use napi::bindgen_prelude::{Uint32Array, Uint8Array};
 use napi::{Env, JsFunction, JsTypedArray, JsUnknown, Status, TypedArrayType, ValueType};
 use napi_derive::napi;
-use rusqlite::types::{Value, ValueRef};
-use rusqlite::{Row, Statement};
 use serde_json::{json, Map, Value as Json};
 use std::cell::{Ref, RefCell};
 
@@ -80,6 +84,17 @@ fn database_failure(failure: DatabaseError) -> napi::Error {
             "operation": operation,
             "cause": failure_json(&Some(cause)),
         }),
+    })
+}
+
+/// A write's JSON text as the value it describes, or a `parameter` failure naming what it is not.
+fn parsed<T: serde::de::DeserializeOwned>(text: &str, what: &str) -> napi::Result<T> {
+    serde_json::from_str(text).map_err(|failure| {
+        thrown(json!({
+            "kind": "parameter",
+            "index": 0,
+            "message": format!("not a valid {what}: {failure}"),
+        }))
     })
 }
 
@@ -441,6 +456,53 @@ impl NativeStoreDatabase {
     #[napi]
     pub fn exec(&self, sql: String) -> napi::Result<()> {
         exec(self.database()?.connection(), &sql).map_err(|failure| sqlite_failure(&failure))
+    }
+
+    /// Replace one file's rows with `file`, a `FileWrite` as JSON text: one call per file, not one
+    /// per row. The caller holds the transaction.
+    #[napi]
+    pub fn write_file(&self, file: String) -> napi::Result<()> {
+        let file: FileWrite = parsed(&file, "file write")?;
+        write_file(self.database()?.connection(), &file).map_err(|failure| sqlite_failure(&failure))
+    }
+
+    /// Replace the edges found in `source_path` with `edges`, an `EdgeWrite` list as JSON text.
+    #[napi]
+    pub fn write_edges(&self, source_path: String, edges: String) -> napi::Result<()> {
+        let edges: Vec<EdgeWrite> = parsed(&edges, "edges")?;
+        write_edges(self.database()?.connection(), &source_path, &edges)
+            .map_err(|failure| sqlite_failure(&failure))
+    }
+
+    /// Insert or update corpus records, a `CorpusRecordWrite` list as JSON text.
+    #[napi]
+    pub fn write_corpus_records(&self, records: String) -> napi::Result<()> {
+        let records: Vec<CorpusRecordWrite> = parsed(&records, "corpus records")?;
+        write_corpus_records(self.database()?.connection(), &records)
+            .map_err(|failure| sqlite_failure(&failure))
+    }
+
+    /// Replace a source's cards: `source` is a `SourceWrite` as JSON text, `vectors` every card's
+    /// normalised vector, back to back, as raw floats.
+    #[napi]
+    pub fn write_source(&self, source: String, vectors: Uint8Array) -> napi::Result<()> {
+        let source: SourceWrite = parsed(&source, "source")?;
+        write_source(self.database()?.connection(), &source, &vectors).map_err(|failure| {
+            match failure {
+                SourceWriteError::Sqlite(failure) => sqlite_failure(&failure),
+                other => thrown(json!({
+                    "kind": "parameter",
+                    "index": 1,
+                    "message": other.to_string(),
+                })),
+            }
+        })
+    }
+
+    /// Remove everything held for `path`, indexed or quarantined, and say whether anything was.
+    #[napi]
+    pub fn clear_file(&self, path: String) -> napi::Result<bool> {
+        clear_file(self.database()?.connection(), &path).map_err(|failure| sqlite_failure(&failure))
     }
 
     /// Run one statement with `params`, discarding any rows, and say what it changed.

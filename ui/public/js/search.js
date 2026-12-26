@@ -235,15 +235,19 @@ export function initSearchStudio(_state, api) {
       resultsMetaText.textContent = `Searching "${query}"...`;
     }
 
+    // The sliders weigh the retriever's lanes: `symbols` (code), `docs`, and `structural` (WQL).
+    // The mode leaves lanes out: semantic drops the structural lane, structural the dense ones.
+    const mode = searchModeSelect?.value || 'fused';
+    const weights = {
+      symbols: mode === 'structural' ? 0 : Number(weightCode?.value || 1.0),
+      docs: mode === 'structural' ? 0 : Number(weightDocs?.value || 0.8),
+      structural: mode === 'semantic' ? 0 : Number(weightWql?.value || 1.0),
+    };
     const payload = {
       query,
       wql: filterWql?.value.trim() || undefined,
       scope: filterScope?.value.trim() || undefined,
-      weights: {
-        code: Number(weightCode?.value || 1.0),
-        docs: Number(weightDocs?.value || 0.8),
-        wql: Number(weightWql?.value || 1.0),
-      },
+      weights,
     };
 
     const startTime = performance.now();
@@ -251,13 +255,68 @@ export function initSearchStudio(_state, api) {
       const resp = await api.search(payload);
       const elapsed = (performance.now() - startTime).toFixed(1);
       const items = resp?.result?.items || resp?.result?.hits;
-      if (resp?.success && Array.isArray(items)) {
-        renderResults(items, elapsed);
-      } else {
+      if (!resp?.success || !Array.isArray(items)) {
         renderState(stateOf(resp) ?? { state: 'error', error: 'the search gave no results list' });
+        return;
       }
+      if (items.length === 0 && mode !== 'structural' && !query.startsWith('/')) {
+        // Nothing by meaning: if the index holds no embeddings at all, that is why. Say so, and
+        // look the words up by name instead, structurally.
+        if (await hasNoEmbeddings()) return searchByName(query, payload, startTime);
+      }
+      renderResults(items, elapsed);
     } catch (err) {
       renderState(unreachable(err));
+    }
+  }
+
+  /** Whether no channel of this index holds an embedded card (it was indexed with --no-embed). */
+  async function hasNoEmbeddings() {
+    try {
+      const resp = await api.getStatus();
+      const channels = resp?.status?.channels ?? [];
+      return channels.length > 0 && channels.every((channel) => !channel.cards);
+    } catch {
+      return false;
+    }
+  }
+
+  /** A name match in WQL for each word of a plain query, case-insensitive. */
+  function nameQueryOf(query) {
+    const words = query.split(/[^A-Za-z0-9_$#]+/).filter((word) => word.length >= 2);
+    if (words.length === 0) return undefined;
+    const pattern = words
+      .map((word) =>
+        [...word]
+          .map((ch) =>
+            /[A-Za-z]/.test(ch)
+              ? `[${ch.toLowerCase()}${ch.toUpperCase()}]`
+              : ch.replace(/[$#]/g, (c) => `\\${c}`),
+          )
+          .join(''),
+      )
+      .join('|');
+    return `//*[@name~="${pattern}"]`;
+  }
+
+  async function searchByName(query, payload, startTime) {
+    const wql = nameQueryOf(query);
+    if (!wql) {
+      renderState({ state: 'no-embeddings', error: '' });
+      return;
+    }
+    const resp = await api.search({ ...payload, query: wql, weights: { structural: 1 } });
+    const items = resp?.result?.items || resp?.result?.hits;
+    if (!resp?.success || !Array.isArray(items)) {
+      renderState(
+        stateOf(resp) ?? { state: 'error', error: 'the name lookup gave no results list' },
+      );
+      return;
+    }
+    const elapsed = (performance.now() - startTime).toFixed(1);
+    renderResults(items, elapsed);
+    if (resultsMetaText) {
+      resultsMetaText.innerHTML = `<span class="badge badge-amber">No embeddings</span> This index was built without embeddings, so plain-language search has nothing to compare. Showing <strong>${items.length}</strong> name match${items.length === 1 ? '' : 'es'} for <code>${escapeHtml(wql)}</code> instead. Index with a model for search by meaning.`;
     }
   }
 

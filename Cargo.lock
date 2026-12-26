@@ -118,7 +118,7 @@ dependencies = [
  "napi-build",
  "napi-derive",
  "rayon",
- "rusqlite",
+ "serde",
  "serde_json",
 ]
 

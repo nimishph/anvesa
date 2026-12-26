@@ -1,12 +1,15 @@
-import { describe, expect, test } from 'bun:test';
+import { afterAll, describe, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  type ClonesJson,
   EmbedderUnavailableError,
+  type FileStructure,
   NotIndexedError,
+  type StructureFile,
   TargetError,
 } from '@cntxt-labs/anvesa-retriever';
 import { ASSETS } from './assets.ts';
@@ -14,7 +17,7 @@ import { buildDashboardUrl, ensureUiRunning, type LiveRetriever, startUiServer }
 
 interface ApiResponse {
   readonly success: boolean;
-  /** Why there is no answer (this checkout may have no index), when there is none. */
+  /** Why there is no answer, when there is none. */
   readonly state?: string;
 }
 
@@ -46,6 +49,15 @@ async function occupy(port: number): Promise<() => Promise<void>> {
   return () => new Promise((done) => blocker.close(() => done()));
 }
 
+/**
+ * A project with nothing in it, and no models, for tests that are not about the index. Without a
+ * root the server opens the index of the directory the tests run in and loads its encoder, which
+ * is slow and depends on what this machine has indexed.
+ */
+const emptyRoot = mkdtempSync(join(tmpdir(), 'anvesa-ui-empty-'));
+const emptyProject = { root: emptyRoot, models: join(emptyRoot, 'models') };
+afterAll(() => rmSync(emptyRoot, { recursive: true, force: true }));
+
 describe('anvesa-ui server', () => {
   test('buildDashboardUrl constructs target URLs with search parameters', () => {
     expect(buildDashboardUrl('http://localhost:3847')).toBe('http://localhost:3847');
@@ -63,6 +75,7 @@ describe('anvesa-ui server', () => {
 
   test('ensureUiRunning starts or reuses running instance', async () => {
     const running = await ensureUiRunning({
+      ...emptyProject,
       port: 3899,
       open: false,
       queryParams: { q: 'token' },
@@ -84,7 +97,7 @@ describe('anvesa-ui server', () => {
   });
 
   test('serves web assets and requires session token for JSON API endpoints', async () => {
-    const instance = await startUiServer({ port: 3898, open: false });
+    const instance = await startUiServer({ ...emptyProject, port: 3898, open: false });
 
     try {
       // Static assets are accessible without token
@@ -280,7 +293,7 @@ describe('anvesa-ui server', () => {
   });
 
   test('rejects requests with invalid Host header and blocks path traversal', async () => {
-    const instance = await startUiServer({ port: 3897, open: false });
+    const instance = await startUiServer({ ...emptyProject, port: 3897, open: false });
 
     try {
       // Invalid Host header returns 403 Forbidden
@@ -311,9 +324,11 @@ describe('anvesa-ui server', () => {
   test('a port asked for that is taken is an error, and nothing is left running', async () => {
     const release = await occupy(3896);
     try {
-      await expect(startUiServer({ port: 3896, open: false })).rejects.toThrow(/port/);
+      await expect(startUiServer({ ...emptyProject, port: 3896, open: false })).rejects.toThrow(
+        /port/,
+      );
       // The failed start did not register itself, so the next call starts afresh.
-      const started = await ensureUiRunning({ port: 3895, open: false });
+      const started = await ensureUiRunning({ ...emptyProject, port: 3895, open: false });
       try {
         expect(started.port).toBe(3895);
       } finally {
@@ -333,7 +348,7 @@ describe('anvesa-ui server', () => {
       return undefined;
     });
     try {
-      const instance = await startUiServer({ open: false });
+      const instance = await startUiServer({ ...emptyProject, open: false });
       try {
         expect(instance.port).not.toBe(3847);
         expect(instance.port).toBeGreaterThan(0);
@@ -357,6 +372,71 @@ describe('anvesa-ui server', () => {
     expect(scripts.length).toBeGreaterThan(0);
     for (const [, file] of scripts) {
       expect(() => transpiler.transformSync(readFileSync(file, 'utf8'))).not.toThrow();
+    }
+  });
+});
+
+describe('the Structure view API', () => {
+  test('lists source files, walks one stage by stage, finds shared shapes, and reads nothing else', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'anvesa-ui-structure-'));
+    mkdirSync(join(root, 'src'));
+    writeFileSync(
+      join(root, 'src', 'a.js'),
+      'export class Todo {\n  title = "";\n  get done() { return 1; }\n}\nexport const twice = (x) => { const y = x * 2; return y + 1; };\n',
+    );
+    writeFileSync(
+      join(root, 'src', 'b.js'),
+      'import { Todo } from "./a.js";\nexport const again = (n) => { const m = n * 3; return m + 4; };\nnew Todo();\n',
+    );
+    writeFileSync(join(root, 'notes.md'), '# not source\n');
+    const retriever = { close: async () => undefined } as unknown as LiveRetriever;
+    const instance = await startUiServer({ port: 3893, open: false, root, retriever });
+    /** One answer of the Structure API: `T` when it succeeded, else a state saying why not. */
+    const get = async <T = object>(path: string) =>
+      (await (
+        await fetch(`http://127.0.0.1:3893/api/structure/${path}`, {
+          headers: { 'X-Anvesa-Token': instance.token },
+        })
+      ).json()) as { success: boolean; state?: string } & T;
+    try {
+      const files = await get<{ files: readonly StructureFile[] }>('files');
+      expect(files.success).toBe(true);
+      expect(files.files.map((f) => f.path)).toEqual(['src/a.js', 'src/b.js']);
+      expect(files.files.every((f) => f.native)).toBe(true);
+
+      const { file } = await get<{ file: FileStructure }>('file?path=src%2Fa.js');
+      expect(file.language).toBe('javascript');
+      expect(file.source).toContain('class Todo');
+      expect(file.cst.nodes).toBeGreaterThan(file.stats.nodes);
+      expect(file.kept.map((k) => k.kind)).toContain('class_declaration');
+      const members = file.outline.children[0]?.children[0]?.children.map((child) => [
+        child.tag,
+        child.attrs.name,
+      ]);
+      expect(members).toEqual([
+        ['property', 'Todo.title'],
+        ['method', 'Todo.done'],
+      ]);
+      const facts = file.facts as { symbols: { name: string }[] };
+      expect(facts.symbols.map((s) => s.name)).toContain('twice');
+
+      const clones = await get<ClonesJson>('clones');
+      expect(clones.files).toBe(2);
+      expect(clones.groups.map((g) => g.occurrences.map((o) => o.path))).toEqual([
+        ['src/a.js', 'src/b.js'],
+      ]);
+      expect(clones.skipped).toEqual([]);
+
+      // Only files the walk offers: not docs, not paths outside the project, not missing ones.
+      for (const path of ['notes.md', '../outside.js', 'src/missing.js']) {
+        const refused = await get(`file?path=${encodeURIComponent(path)}`);
+        expect(refused.success).toBe(false);
+        expect(refused.state).toBe('invalid');
+      }
+      expect((await get('file')).state).toBe('invalid');
+    } finally {
+      await instance.close();
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });

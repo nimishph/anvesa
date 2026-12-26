@@ -5,7 +5,7 @@
  */
 
 import { CodeLensError, InvalidArgumentError, toCodeLensError } from '@cntxt-labs/anvesa-core';
-import { pathScope } from '@cntxt-labs/anvesa-retriever';
+import { pathScope, requireNativeAddon } from '@cntxt-labs/anvesa-retriever';
 import type { Environment } from '../environment.ts';
 import { UnknownCommandError } from '../errors.ts';
 import { blockNetwork, NetworkBlockedError, type NetworkGuard } from '../network-guard.ts';
@@ -114,6 +114,8 @@ export async function runCli(argv: readonly string[], environment: Environment):
     // Checked before anything is opened, so a scope that can never match fails at once, by name.
     pathScope(parsed.values.scope, '--scope');
     if (!command) return usage(environment, `unknown command "${word}"`);
+    // Parsing, vector math and fusion are native only: without the addon, stop here, not midway.
+    requireNativeAddon(`run ${word}`);
     if (audit) guard = blockNetwork();
     const ctx: Context = {
       environment,

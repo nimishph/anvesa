@@ -1,18 +1,19 @@
 import { describe, expect, test } from 'bun:test';
 import { dirname, join } from 'node:path';
+import { NativeSyntaxMissingError } from './errors.ts';
+import { builtinLanguages } from './languages.ts';
 import {
   extractFileOutline,
   isRustSyntaxAvailable,
   loadRustSyntax,
+  nativeLanguageKeys,
   parseFilesBatch,
+  requireRustSyntax,
   rustSyntaxBindingCandidates,
-  setRustSyntaxEnabled,
 } from './rust-bridge.ts';
 
-// The native binding is built by `cargo build -p anvesa-napi` and is not checked in, so a checkout
-// without it (CI, a fresh clone) skips the tests that need it rather than failing on its absence.
-// The pure-TS fallback tests below run either way.
-const nativeTest = test.skipIf(loadRustSyntax() === null);
+// The addon is required: build it with `bun run native:build` before testing. These tests fail,
+// rather than skip, when it is missing.
 
 describe('Rust Native Tree-Sitter Syntax Bridge (anv-gjm)', () => {
   test('native syntax candidates include the packaged runtime path', () => {
@@ -20,7 +21,17 @@ describe('Rust Native Tree-Sitter Syntax Bridge (anv-gjm)', () => {
     expect(candidates).toContain(join(dirname(process.execPath), 'runtime', 'anvesa_napi.node'));
   });
 
-  nativeTest('native syntax bridge loads and detects availability', () => {
+  test('every built-in language is parsed natively', () => {
+    const keys = builtinLanguages().map((language) => language.key);
+    expect([...nativeLanguageKeys()].sort()).toEqual([...keys].sort());
+  });
+
+  test('the addon has a grammar for every built-in language', () => {
+    const compiled = loadRustSyntax()?.nativeLanguages?.() ?? [];
+    expect([...compiled].sort()).toEqual([...nativeLanguageKeys()].sort());
+  });
+
+  test('native syntax bridge loads and detects availability', () => {
     const available = isRustSyntaxAvailable();
     expect(available).toBe(true);
 
@@ -30,9 +41,8 @@ describe('Rust Native Tree-Sitter Syntax Bridge (anv-gjm)', () => {
     expect(typeof bridge?.parseFilesBatchNative).toBe('function');
   });
 
-  nativeTest('extracts TypeScript functions, classes, interfaces, and imports', () => {
-    const bridge = loadRustSyntax();
-    if (!bridge) return;
+  test('extracts TypeScript functions, classes, interfaces, and imports', () => {
+    const bridge = requireRustSyntax('test');
 
     const source = `
 import { Config } from './config';
@@ -94,9 +104,8 @@ export interface ServerOpts {
     expect(callNames).toContain('express');
   });
 
-  nativeTest('extracts Python functions, classes, calls, and docstrings', () => {
-    const bridge = loadRustSyntax();
-    if (!bridge) return;
+  test('extracts Python functions, classes, calls, and docstrings', () => {
+    const bridge = requireRustSyntax('test');
 
     const source = `
 import sys
@@ -128,9 +137,8 @@ class DataProcessor:
     expect(callNames).toContain('sum');
   });
 
-  nativeTest('parses multiple files in parallel across CPU cores using Rayon', () => {
-    const bridge = loadRustSyntax();
-    if (!bridge) return;
+  test('parses multiple files in parallel across CPU cores using Rayon', () => {
+    const bridge = requireRustSyntax('test');
 
     const files = [
       {
@@ -164,9 +172,8 @@ class DataProcessor:
     expect(results[3]?.symbols[0]?.name).toBe('FuncD');
   });
 
-  nativeTest('gracefully handles syntax errors in malformed source', () => {
-    const bridge = loadRustSyntax();
-    if (!bridge) return;
+  test('gracefully handles syntax errors in malformed source', () => {
+    const bridge = requireRustSyntax('test');
 
     const malformed = 'export function broken( { return ';
     const outline = bridge.extractFileOutlineNative('bad.ts', 'typescript', malformed);
@@ -175,11 +182,8 @@ class DataProcessor:
     expect(outline.hasSyntaxErrors).toBe(true);
   });
 
-  test('TS wrapper extractFileOutline and parseFilesBatch function seamlessly in pure TS mode', () => {
-    try {
-      // Test native first
-      setRustSyntaxEnabled(true);
-      const code = `
+  test('extractFileOutline and parseFilesBatch parse natively', () => {
+    const code = `
 import { Foo } from './foo';
 export function calculate(val: number): number {
   return val * 2;
@@ -190,28 +194,28 @@ export class Calculator {
   }
 }
 `;
-      const nativeOutline = extractFileOutline('calc.ts', 'typescript', code);
-      expect(nativeOutline.symbols.map((s) => s.name)).toContain('calculate');
-      expect(nativeOutline.symbols.map((s) => s.name)).toContain('Calculator');
+    const outline = extractFileOutline('calc.ts', 'typescript', code);
+    const names = outline.symbols.map((s) => s.name);
+    expect(names).toContain('calculate');
+    expect(names).toContain('Calculator');
+    expect(outline.imports[0]?.specifier).toBe('./foo');
 
-      // Test pure TS mode (core compiled to TS)
-      setRustSyntaxEnabled(false);
-      const tsOutline = extractFileOutline('calc.ts', 'typescript', code);
-      expect(tsOutline.symbols.map((s) => s.name)).toContain('calculate');
-      expect(tsOutline.symbols.map((s) => s.name)).toContain('Calculator');
-      expect(tsOutline.symbols.map((s) => s.name)).toContain('compute');
-      expect(tsOutline.imports[0]?.specifier).toBe('./foo');
+    const batch = parseFilesBatch([
+      { path: 'a.ts', language: 'typescript', source: 'export function hello() {}' },
+      { path: 'b.py', language: 'python', source: 'def greet():\n    pass' },
+    ]);
+    expect(batch.map((o) => o.symbols[0]?.name)).toEqual(['hello', 'greet']);
+  });
 
-      // Test batch parsing in pure TS mode
-      const batch = parseFilesBatch([
-        { path: 'a.ts', language: 'typescript', source: 'export function hello() {}' },
-        { path: 'b.py', language: 'python', source: 'def greet():\n    pass' },
-      ]);
-      expect(batch.length).toBe(2);
-      expect(batch[0]?.symbols[0]?.name).toBe('hello');
-      expect(batch[1]?.symbols[0]?.name).toBe('greet');
+  test('without the addon, outlining says how to build it instead of parsing another way', () => {
+    const before = process.env.ANVESA_DISABLE_NATIVE;
+    process.env.ANVESA_DISABLE_NATIVE = '1';
+    try {
+      expect(() => extractFileOutline('a.ts', 'typescript', '')).toThrow(NativeSyntaxMissingError);
+      expect(() => parseFilesBatch([])).toThrow(NativeSyntaxMissingError);
     } finally {
-      setRustSyntaxEnabled(true);
+      if (before === undefined) delete process.env.ANVESA_DISABLE_NATIVE;
+      else process.env.ANVESA_DISABLE_NATIVE = before;
     }
   });
 });

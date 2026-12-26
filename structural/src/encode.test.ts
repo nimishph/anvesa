@@ -26,6 +26,76 @@ const c = y => y;
   });
 });
 
+describe('function expressions', () => {
+  const source = `function Todo(title) { this.title = title; }
+Todo.prototype.toggle = function () { return !this.done; };
+exports.run = (task) => task();
+const toggle = function (todo) { return todo; };
+(function setup() { return 1; })();
+this.skip = function () {};
+items[0] = function () {};
+`;
+
+  test('a function assigned through a prototype is a method of its owner', async () => {
+    const { root } = await encodeTs(engine, source, 'a.js');
+    const toggle = byName(root, 'function', 'Todo.toggle');
+    expect(attr(toggle, 'baseName')).toBe('toggle');
+    expect(attr(toggle, 'isMethod')).toBe('true');
+    expect(attr(toggle, 'signature')).toBe('Todo.toggle()');
+  });
+
+  test('a callable assigned to a dotted name is named by it', async () => {
+    const { root } = await encodeTs(engine, source, 'a.js');
+    const run = byName(root, 'arrow', 'exports.run');
+    expect(attr(run, 'baseName')).toBe('run');
+    expect(attr(run, 'isMethod')).toBeUndefined();
+    expect(attr(run, 'params')).toBe('task');
+  });
+
+  test('a function expression held by a variable is assigned to it, and a named one keeps its name', async () => {
+    const { root } = await encodeTs(engine, source, 'a.js');
+    const held = byName(root, 'variable', 'toggle')?.children.find((c) => c.tag === 'function');
+    expect(attr(held, 'assignedTo')).toBe('toggle');
+    expect(attr(byName(root, 'function', 'setup'), 'callable')).toBe('true');
+  });
+
+  test('assignments to `this` or a subscript name nothing', async () => {
+    const { root } = await encodeTs(engine, source, 'a.js');
+    const unnamed = nodesTagged(root, 'function').filter(
+      (n) => !n.attrs.has('name') && !n.attrs.has('assignedTo'),
+    );
+    expect(unnamed.map((n) => attr(n, 'line'))).toEqual(['6', '7']);
+  });
+});
+
+describe('class heritage', () => {
+  test('a class records what it extends, as written', async () => {
+    const { root } = await encodeTs(
+      engine,
+      `class A {}
+class B extends A {}
+class C extends ns.Base {}
+const M = (Base) => class extends mix(Base) {};
+`,
+      'a.js',
+    );
+    expect(attr(byName(root, 'class', 'A'), 'extends')).toBeUndefined();
+    expect(attr(byName(root, 'class', 'B'), 'extends')).toBe('A');
+    expect(attr(byName(root, 'class', 'C'), 'extends')).toBe('ns.Base');
+    const anonymous = nodesTagged(root, 'class').find((n) => !n.attrs.has('name'));
+    expect(attr(anonymous, 'extends')).toBe('mix(Base)');
+  });
+
+  test('TypeScript: the extends clause without its type arguments, never the implements clause', async () => {
+    const { root } = await encodeTs(
+      engine,
+      'class P<T> extends Base<T> implements Thing {}\nclass Q implements Thing {}\n',
+    );
+    expect(attr(byName(root, 'class', 'P'), 'extends')).toBe('Base');
+    expect(attr(byName(root, 'class', 'Q'), 'extends')).toBeUndefined();
+  });
+});
+
 describe('naming and structure (TypeScript)', () => {
   const source = `import { x } from './x';
 export class Outer {

@@ -7,6 +7,7 @@ import { initSearchStudio } from './search.js';
 import { initSettings } from './settings.js';
 import { stateOf } from './state-panel.js';
 import { initStatusAndWql } from './status.js';
+import { initStructure } from './structure.js';
 
 class ApiClient {
   constructor(baseUrl = '') {
@@ -88,6 +89,25 @@ class ApiClient {
     return res.json();
   }
 
+  async getStructureFiles(refresh = false) {
+    const url = `${this.baseUrl}/api/structure/files${refresh ? '?refresh=1' : ''}`;
+    const res = await fetch(this._withToken(url), { headers: this._headers() });
+    return res.json();
+  }
+
+  async getStructureFile(path) {
+    const url = `${this.baseUrl}/api/structure/file?path=${encodeURIComponent(path)}`;
+    const res = await fetch(this._withToken(url), { headers: this._headers() });
+    return res.json();
+  }
+
+  async getStructureClones() {
+    const res = await fetch(this._withToken(`${this.baseUrl}/api/structure/clones`), {
+      headers: this._headers(),
+    });
+    return res.json();
+  }
+
   async getRoutes(method, path) {
     let url = `${this.baseUrl}/api/routes`;
     const params = [];
@@ -126,6 +146,7 @@ document.addEventListener('DOMContentLoaded', () => {
       if (view) switchView(view);
       // Read afresh each time, so the view shows the file as it is now.
       if (view === 'settings') void settings.load();
+      if (view === 'structure') structure.load();
     });
   });
 
@@ -298,6 +319,7 @@ document.addEventListener('DOMContentLoaded', () => {
   initGraphVisualizer(state, api);
   initStatusAndWql(state, api);
   const settings = initSettings(api);
+  const structure = initStructure(api);
 
   // Parse and apply URL query parameters (Agent UI Showcase)
   function applyUrlParameters() {
