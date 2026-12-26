@@ -6,6 +6,7 @@
     "generator_function_declaration": "function",
     "generator_function": "function",
     "function": "function",
+    "function_expression": "function",
     "arrow_function": "arrow",
     "class_declaration": "class",
     "class": "class",
@@ -17,6 +18,9 @@
     "export_statement": "export",
     "method_definition": "method",
     "property_definition": "property",
+    "field_definition": "property",
+    "public_field_definition": "property",
+    "class_static_block": "initializer",
     "call_expression": "call",
     "return_statement": "return",
     "if_statement": "if",
@@ -102,7 +106,9 @@
     "export",
     "variable",
     "enum",
-    "module"
+    "module",
+    "property",
+    "initializer"
   ],
   "maxDepth": 10,
   "nameExtractors": {

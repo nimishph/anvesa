@@ -106,3 +106,20 @@ export class VectorStoreError extends DenseSubsystemError {
     });
   }
 }
+
+/**
+ * The native addon, which does every vector operation and rank fusion, is not there or cannot be
+ * loaded. There is no other implementation: nothing dense runs without it.
+ */
+export class NativeDenseMissingError extends DenseSubsystemError {
+  readonly code = 'DENSE_NATIVE_MISSING';
+
+  constructor(operation: string, failures: readonly string[] = [], init: ErrorInit = {}) {
+    const why = failures.length > 0 ? ` (${failures.join('; ')})` : '';
+    super(`Cannot ${operation}: the native addon (anvesa_napi) is not loaded${why}`, {
+      hint: 'Build it with: bun run native:build',
+      ...init,
+      context: { operation, failures, ...init.context },
+    });
+  }
+}

@@ -1,17 +1,19 @@
 import { describe, expect, test } from 'bun:test';
 import { dirname, join } from 'node:path';
 import { NativeSyntaxMissingError } from './errors.ts';
+import { builtinLanguages } from './languages.ts';
 import {
   extractFileOutline,
   isRustSyntaxAvailable,
   loadRustSyntax,
+  nativeLanguageKeys,
   parseFilesBatch,
+  requireRustSyntax,
   rustSyntaxBindingCandidates,
 } from './rust-bridge.ts';
 
-// The native binding is built by `cargo build -p anvesa-napi` and is not checked in, so a checkout
-// without it (CI, a fresh clone) skips the tests that need it rather than failing on its absence.
-const nativeTest = test.skipIf(loadRustSyntax() === null);
+// The addon is required: build it with `bun run native:build` before testing. These tests fail,
+// rather than skip, when it is missing.
 
 describe('Rust Native Tree-Sitter Syntax Bridge (anv-gjm)', () => {
   test('native syntax candidates include the packaged runtime path', () => {
@@ -19,7 +21,17 @@ describe('Rust Native Tree-Sitter Syntax Bridge (anv-gjm)', () => {
     expect(candidates).toContain(join(dirname(process.execPath), 'runtime', 'anvesa_napi.node'));
   });
 
-  nativeTest('native syntax bridge loads and detects availability', () => {
+  test('every built-in language is parsed natively', () => {
+    const keys = builtinLanguages().map((language) => language.key);
+    expect([...nativeLanguageKeys()].sort()).toEqual([...keys].sort());
+  });
+
+  test('the addon has a grammar for every built-in language', () => {
+    const compiled = loadRustSyntax()?.nativeLanguages?.() ?? [];
+    expect([...compiled].sort()).toEqual([...nativeLanguageKeys()].sort());
+  });
+
+  test('native syntax bridge loads and detects availability', () => {
     const available = isRustSyntaxAvailable();
     expect(available).toBe(true);
 
@@ -29,9 +41,8 @@ describe('Rust Native Tree-Sitter Syntax Bridge (anv-gjm)', () => {
     expect(typeof bridge?.parseFilesBatchNative).toBe('function');
   });
 
-  nativeTest('extracts TypeScript functions, classes, interfaces, and imports', () => {
-    const bridge = loadRustSyntax();
-    if (!bridge) return;
+  test('extracts TypeScript functions, classes, interfaces, and imports', () => {
+    const bridge = requireRustSyntax('test');
 
     const source = `
 import { Config } from './config';
@@ -93,9 +104,8 @@ export interface ServerOpts {
     expect(callNames).toContain('express');
   });
 
-  nativeTest('extracts Python functions, classes, calls, and docstrings', () => {
-    const bridge = loadRustSyntax();
-    if (!bridge) return;
+  test('extracts Python functions, classes, calls, and docstrings', () => {
+    const bridge = requireRustSyntax('test');
 
     const source = `
 import sys
@@ -127,9 +137,8 @@ class DataProcessor:
     expect(callNames).toContain('sum');
   });
 
-  nativeTest('parses multiple files in parallel across CPU cores using Rayon', () => {
-    const bridge = loadRustSyntax();
-    if (!bridge) return;
+  test('parses multiple files in parallel across CPU cores using Rayon', () => {
+    const bridge = requireRustSyntax('test');
 
     const files = [
       {
@@ -163,9 +172,8 @@ class DataProcessor:
     expect(results[3]?.symbols[0]?.name).toBe('FuncD');
   });
 
-  nativeTest('gracefully handles syntax errors in malformed source', () => {
-    const bridge = loadRustSyntax();
-    if (!bridge) return;
+  test('gracefully handles syntax errors in malformed source', () => {
+    const bridge = requireRustSyntax('test');
 
     const malformed = 'export function broken( { return ';
     const outline = bridge.extractFileOutlineNative('bad.ts', 'typescript', malformed);
@@ -174,7 +182,7 @@ class DataProcessor:
     expect(outline.hasSyntaxErrors).toBe(true);
   });
 
-  nativeTest('extractFileOutline and parseFilesBatch parse natively', () => {
+  test('extractFileOutline and parseFilesBatch parse natively', () => {
     const code = `
 import { Foo } from './foo';
 export function calculate(val: number): number {

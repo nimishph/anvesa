@@ -164,11 +164,12 @@ export class RuntimeInitError extends SyntaxSubsystemError {
 export class NativeSyntaxMissingError extends SyntaxSubsystemError {
   readonly code = 'SYNTAX_NATIVE_MISSING';
 
-  constructor(operation: string, init: ErrorInit = {}) {
-    super(`Cannot ${operation}: the native parser (anvesa_napi) is not loaded`, {
+  constructor(operation: string, failures: readonly string[] = [], init: ErrorInit = {}) {
+    const why = failures.length > 0 ? ` (${failures.join('; ')})` : '';
+    super(`Cannot ${operation}: the native parser (anvesa_napi) is not loaded${why}`, {
       hint: 'Build it with: bun run native:build',
       ...init,
-      context: { operation, ...init.context },
+      context: { operation, failures, ...init.context },
     });
   }
 }

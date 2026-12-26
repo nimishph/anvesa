@@ -5,9 +5,9 @@ import {
   collapseKey,
   DimensionMismatchError,
   dot,
-  loadRustDense,
   normalize,
   type QuarantinedCard,
+  requireRustDense,
   type ScoredId,
   type SearchHit,
   type SearchOptions,
@@ -221,14 +221,13 @@ export class SqliteVectorStore implements VectorStore {
 
   /**
    * The same scan in the native addon, which reads the file on its own read-only connection so no
-   * row crosses into JavaScript. `undefined` when it cannot stand in for {@link #scan}: no addon (or
-   * one built before the scan existed), Linux or macOS (see below), an in-memory database it
+   * row crosses into JavaScript. `undefined` when it cannot stand in for {@link #scan}: Linux or
+   * macOS (see below), an in-memory database it
    * cannot see, writes still grouped in an open transaction, a `filter` that only JavaScript can
    * run, or a file it could not open or read. It ranks exactly as `#scan` does, and
    * refuses a corrupt vector and an expired deadline the same way.
    */
   #scanNative(unit: Float32Array, options: SearchOptions): Scored[] | undefined {
-    const native = loadRustDense();
     const path = this.#database.path;
     // Grouped writes are not committed yet, so another connection would not see them. And only on
     // Windows: the addon links its own copy of SQLite, and on Linux and macOS a file's locks belong
@@ -236,21 +235,21 @@ export class SqliteVectorStore implements VectorStore {
     // (SQLite's "multiple copies of SQLite in one application"). Windows locks per handle.
     if (
       process.platform !== 'win32' ||
-      !native?.scanVectorsNative ||
       options.filter ||
       path === MEMORY_DATABASE ||
       this.#database.grouping
     ) {
       return undefined;
     }
+    const native = requireRustDense('search the vector store');
     options.deadline?.throwIfExpired('search the vector store');
     const remaining = options.deadline?.remainingMs() ?? null;
     if (!this.#nativeOpened) {
       // The addon keeps a connection to the file between searches; it goes when this one does.
       this.#nativeOpened = true;
-      this.#database.onClose(() => native.releaseVectorScan?.(path));
+      this.#database.onClose(() => native.releaseVectorScan(path));
     }
-    let result: ReturnType<NonNullable<typeof native.scanVectorsNative>>;
+    let result: ReturnType<typeof native.scanVectorsNative>;
     try {
       result = native.scanVectorsNative(
         path,

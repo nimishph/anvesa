@@ -5,11 +5,11 @@ import type {
   SyntaxRuntime,
   SyntaxTree,
 } from '@cntxt-labs/anvesa-syntax';
-import { extractVueScript } from '@cntxt-labs/anvesa-syntax';
+import { extractVueScript, NativeSyntaxMissingError } from '@cntxt-labs/anvesa-syntax';
 import { type EncodeStats, encodeTree } from './encode.ts';
 import { MappingNotFoundError } from './errors.ts';
 import { toHit, type WqlHit } from './hits.ts';
-import { type LanguageMapping, MappingRegistry } from './mapping.ts';
+import { MappingRegistry } from './mapping.ts';
 import { encodeNative, isNativeLanguage } from './native.ts';
 import type { WNode } from './node.ts';
 import { attachSfcComponent } from './sfc.ts';
@@ -18,11 +18,6 @@ import { matchWql, parseWql, type WqlQuery } from './wql.ts';
 export interface StructuralEngineOptions {
   readonly runtime: SyntaxRuntime;
   readonly mappings?: MappingRegistry;
-  /**
-   * Encode natively where the addon has the language's grammar compiled in (the default), and on
-   * web-tree-sitter only where it does not. `false` always uses web-tree-sitter.
-   */
-  readonly native?: boolean;
 }
 
 export interface EncodeSourceOptions {
@@ -65,12 +60,9 @@ export class StructuralEngine {
   readonly runtime: SyntaxRuntime;
   readonly mappings: MappingRegistry;
 
-  readonly native: boolean;
-
   constructor(options: StructuralEngineOptions) {
     this.runtime = options.runtime;
     this.mappings = options.mappings ?? new MappingRegistry();
-    this.native = options.native ?? true;
   }
 
   async encode(
@@ -87,19 +79,22 @@ export class StructuralEngine {
   }
 
   /**
-   * The language a target is in, when the addon parses it natively and a mapping serves it; else
+   * The language a target is in, when it is a built-in language and so parsed natively; else
    * `undefined`, and the caller parses on web-tree-sitter (which also reports what is missing).
    */
   nativeLanguageOf(target: ParseTarget): string | undefined {
-    if (!this.native) return undefined;
     const definition =
       'language' in target
         ? this.runtime.registry.byKey(target.language)
         : this.runtime.registry.forPath(target.path);
-    if (!definition || !isNativeLanguage(definition.key)) return undefined;
-    return this.mappings.mappingFor(definition.key) ? definition.key : undefined;
+    return definition && isNativeLanguage(definition.key) ? definition.key : undefined;
   }
 
+  /**
+   * A built-in language's outline, built natively; `undefined` for any other language. A built-in
+   * language without a mapping is a `MappingNotFoundError`, and without the addon a
+   * `NativeSyntaxMissingError`: it is never parsed another way.
+   */
   #encodeNatively(
     source: string,
     target: ParseTarget,
@@ -107,7 +102,7 @@ export class StructuralEngine {
   ): EncodedFile | undefined {
     const language = this.nativeLanguageOf(target);
     if (language === undefined) return undefined;
-    const mapping = this.mappings.mappingFor(language) as LanguageMapping;
+    const { mapping } = this.mappings.require(language);
     const path = options.path ?? ('path' in target ? target.path : undefined);
     options.deadline?.throwIfExpired(`encode ${path ?? language}`);
     const encoded = encodeNative(
@@ -121,7 +116,7 @@ export class StructuralEngine {
         ...(options.positions === undefined ? {} : { positions: options.positions }),
       },
     );
-    if (!encoded) return undefined;
+    if (!encoded) throw new NativeSyntaxMissingError(`encode ${path ?? language}`);
     return {
       path,
       language,
@@ -136,6 +131,9 @@ export class StructuralEngine {
    * disposed afterwards, so `work` must not let it (or any node of it) escape. Use this when
    * something else needs the syntax tree that the outline was built from, such as call sites,
    * rather than parsing the file a second time.
+   *
+   * The tree is web-tree-sitter's, so this parses on web-tree-sitter whatever the language, and a
+   * built-in language needs its wasm grammar here. `encode` parses built-in languages natively.
    */
   async withEncoded<T>(
     source: string,
@@ -152,7 +150,6 @@ export class StructuralEngine {
     // stop it. Say that before parsing: otherwise the file is parsed on web-tree-sitter, fails
     // there for lack of a wasm file, and the reader is told to install a grammar they have.
     if (
-      this.native &&
       definition !== undefined &&
       isNativeLanguage(definition.key) &&
       !this.mappings.has(definition.key)

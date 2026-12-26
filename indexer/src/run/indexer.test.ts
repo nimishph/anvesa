@@ -11,7 +11,7 @@ import {
   symbolsTransformer,
 } from '@cntxt-labs/anvesa-dense';
 import { parseWExpr, StructuralEngine, WEXPR_FORMAT_VERSION } from '@cntxt-labs/anvesa-structural';
-import { npmPackageSource, SyntaxRuntime } from '@cntxt-labs/anvesa-syntax';
+import { LanguageRegistry, npmPackageSource, SyntaxRuntime } from '@cntxt-labs/anvesa-syntax';
 import { FactExtractor } from '../extract/extract.ts';
 import { EDGE } from '../graph/edges.ts';
 import { MemoryIndexStore } from '../store/memory-index-store.ts';
@@ -29,10 +29,27 @@ afterAll(async () => {
   cleanupTrees();
 });
 
-function newRuntime(): SyntaxRuntime {
-  const runtime = new SyntaxRuntime({ sources: [npmPackageSource(import.meta.filename)] });
+function newRuntime(registry?: LanguageRegistry): SyntaxRuntime {
+  const runtime = new SyntaxRuntime({
+    sources: [npmPackageSource(import.meta.filename)],
+    ...(registry ? { registry } : {}),
+  });
   runtimes.push(runtime);
   return runtime;
+}
+
+/**
+ * The built-in languages, which are parsed natively, and Zig, which is not: it would be parsed on
+ * web-tree-sitter, and no Zig grammar is installed. Its files are the ones that cannot be parsed.
+ */
+function withUnparseableZig(): LanguageRegistry {
+  const registry = new LanguageRegistry();
+  registry.register({
+    key: 'zig',
+    extensions: ['.zig'],
+    grammar: { id: 'zig', npmPackage: 'tree-sitter-zig', file: 'tree-sitter-zig.wasm' },
+  });
+  return registry;
 }
 
 /** Give every file in a tree an old modification time, so the racily-clean rule does not apply. */
@@ -82,17 +99,25 @@ interface Setup {
 
 async function setup(
   files: Record<string, string>,
-  options: Partial<IndexerOptions> & { store?: IndexStore; root?: string; native?: boolean } = {},
+  options: Partial<IndexerOptions> & {
+    store?: IndexStore;
+    root?: string;
+    registry?: LanguageRegistry;
+  } = {},
 ): Promise<Setup> {
   const root = options.root ?? makeTree(files);
   if (!options.root) age(root);
   const workspace = await Workspace.open({ root, config: defaultConfig() });
   const store = options.store ?? new MemoryIndexStore();
-  const { native, ...rest } = options;
-  const extractor = new CountingExtractor(
-    new StructuralEngine({ runtime: newRuntime(), ...(native === undefined ? {} : { native }) }),
-  );
-  const indexer = new Indexer({ workspace, store, extractor, ...rest });
+  const { registry, ...rest } = options;
+  const extractor = new CountingExtractor(new StructuralEngine({ runtime: newRuntime(registry) }));
+  const indexer = new Indexer({
+    workspace,
+    store,
+    extractor,
+    ...(registry ? { languages: registry } : {}),
+    ...rest,
+  });
   return { root, store, extractor, indexer };
 }
 
@@ -333,33 +358,32 @@ describe('incremental runs', () => {
 });
 
 describe('failure isolation', () => {
-  // Where the addon is built, Go is parsed natively. On web-tree-sitter this runtime has no Go
-  // grammar, which is the failure these two tests need.
+  // Zig is not a built-in language and its grammar is not installed: the failure these need.
   test('a file that cannot be indexed is quarantined with the reason, and the rest carry on', async () => {
     const { indexer, store } = await setup(
       {
         ...project,
         'bin.ts': 'export const x = 1;\0\0\0',
-        'main.go': 'package main\nfunc main() {}\n',
+        'main.zig': 'pub fn main() void {}\n',
       },
-      { native: false },
+      { registry: withUnparseableZig() },
     );
     const report = await indexer.index();
     const byPath = Object.fromEntries(report.quarantined.map((q) => [q.path, q.reason]));
     expect(byPath['bin.ts']).toBe('binary');
-    expect(byPath['main.go']).toBe('parse-failed');
+    expect(byPath['main.zig']).toBe('parse-failed');
     expect(report.files.added).toBe(4);
     expect(accounted(report)).toBe(report.files.seen);
     expect((await store.quarantinedFiles()).items.map((q) => q.path)).toEqual([
       'bin.ts',
-      'main.go',
+      'main.zig',
     ]);
   });
 
   test('a quarantined file is left alone until it changes, or is retried on request', async () => {
     const { indexer, extractor, root } = await setup(
-      { ...project, 'main.go': 'package main\n' },
-      { native: false },
+      { ...project, 'main.zig': 'pub fn main() void {}\n' },
+      { registry: withUnparseableZig() },
     );
     await indexer.index();
     const second = await indexer.index();

@@ -50,12 +50,7 @@ export type {
   RustDenseBinding,
   ScoredIndex,
 } from './rust-bridge.ts';
-export {
-  isRustDenseAvailable,
-  isRustDenseEnabled,
-  loadRustDense,
-  setRustDenseEnabled,
-} from './rust-bridge.ts';
+export { isRustDenseAvailable, loadRustDense, requireRustDense } from './rust-bridge.ts';
 export type { Scaffold, ScaffoldFile, ScaffoldTemplate } from './scaffold.ts';
 export { scaffoldChannel } from './scaffold.ts';
 export { createTransformServices } from './services.ts';

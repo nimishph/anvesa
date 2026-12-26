@@ -312,6 +312,58 @@ pub fn encode_tree(
                 continue;
             }
         }
+        if tag == "variable" {
+            if let Some(split) = split_bindings(task.syntax) {
+                // One outline node per name the declaration binds (`let a, b`, `const { x, y } = o`).
+                // Whose children each node gets: a `Task` per syntax node to descend into.
+                let mut groups: Vec<Task> = Vec::new();
+                for (position, binding) in split.bindings.iter().enumerate() {
+                    let node = binding_node(
+                        &ctx,
+                        task.syntax,
+                        binding,
+                        position == 0,
+                        task.qualifier.as_deref(),
+                    );
+                    let name: Option<Rc<str>> =
+                        node.attrs.get("name").map(|name| Rc::from(name.as_str()));
+                    let index = arena.len();
+                    arena.push((node, Vec::new()));
+                    arena[task.into].1.push(index);
+                    deepest = deepest.max(depth);
+                    if binding.pattern.is_none() {
+                        groups.push(Task {
+                            syntax: binding.declarator,
+                            into: index,
+                            depth,
+                            qualifier: name,
+                            parent_tag: Rc::from(tag),
+                        });
+                    }
+                }
+                // What a destructured value holds belongs to the scope around it, not to one name.
+                for declarator in split.to_parent {
+                    groups.push(Task {
+                        syntax: declarator,
+                        into: task.into,
+                        depth: task.depth,
+                        qualifier: task.qualifier.clone(),
+                        parent_tag: task.parent_tag.clone(),
+                    });
+                }
+                for group in groups.iter().rev() {
+                    push_children(
+                        &mut pending,
+                        group.syntax,
+                        group.into,
+                        group.depth,
+                        &group.qualifier,
+                        &group.parent_tag,
+                    );
+                }
+                continue;
+            }
+        }
         let node = start_node(
             &ctx,
             task.syntax,
@@ -417,9 +469,26 @@ fn start_node(
     path: Option<&str>,
 ) -> WNode {
     let mut attrs = Attrs::new();
-    let base = name_text(syntax, ctx);
+    let callable = ctx.mapping.is_callable(tag);
+    let mut base = name_text(syntax, ctx);
+    // A nameless callable assigned to a dotted name is named by it: `Todo.prototype.toggle = ...`.
+    let target = if base.is_none() && callable {
+        assignment_target(syntax, ctx.source)
+    } else {
+        None
+    };
+    let mut scope: Option<String> = qualifier.map(str::to_string);
+    if let Some(target) = &target {
+        base = Some(target.base_name.clone());
+        if !target.owner.is_empty() {
+            scope = Some(match scope.as_deref() {
+                Some(q) if !q.is_empty() => format!("{q}.{}", target.owner),
+                _ => target.owner.clone(),
+            });
+        }
+    }
     if let Some(base) = &base {
-        let name = match qualifier {
+        let name = match scope.as_deref() {
             Some(q) if !q.is_empty() => format!("{q}.{base}"),
             _ => base.clone(),
         };
@@ -427,12 +496,22 @@ fn start_node(
         attrs.insert("baseName".to_string(), base.clone());
     }
     attrs.insert("kind".to_string(), syntax.kind().to_string());
+    if let Some(superclass) = superclass_of(syntax, ctx.source) {
+        attrs.insert("extends".to_string(), superclass);
+    }
+    if callable || tag == "property" {
+        for (key, value) in modifiers_of(syntax, ctx.source) {
+            attrs.insert(key.to_string(), value);
+        }
+    }
     if tag == "variable" && base.is_some() {
         if let Some(alias) = alias_target(syntax, ctx.source) {
             attrs.insert("aliasOf".to_string(), alias);
         }
     }
-    if declares(tag, syntax.kind(), base.is_some()) {
+    if tag == "variable" && block_scoped(syntax) {
+        attrs.insert("scope".to_string(), "block".to_string());
+    } else if declares(tag, syntax.kind(), base.is_some()) {
         attrs.insert("declaration".to_string(), "true".to_string());
     }
     attrs.insert(
@@ -458,21 +537,353 @@ fn start_node(
         );
         attrs.insert("endIndex".to_string(), table[syntax.end_byte()].to_string());
     }
-    if ctx.mapping.is_callable(tag) {
+    if callable {
         describe_callable(
             ctx,
             syntax,
             &mut attrs,
             base.as_deref(),
-            qualifier,
+            scope.as_deref(),
             parent_tag,
         );
+        if target.as_ref().is_some_and(|target| target.prototype) {
+            attrs.insert("isMethod".to_string(), "true".to_string());
+        }
     }
     WNode {
         tag: tag.to_string(),
         attrs,
         children: Vec::new(),
     }
+}
+
+// --- assignment targets and superclasses ---------------------------------------------------------
+
+struct AssignmentTarget {
+    /// Everything before the last segment, `prototype` left out: `Todo` for `Todo.prototype.toggle`.
+    owner: String,
+    base_name: String,
+    /// Assigned through a `prototype`, so a method of `owner`.
+    prototype: bool,
+}
+
+/// What a callable is assigned to when it is the right side of an assignment to a plain dotted
+/// name: `exports.run = () => ...`, `Todo.prototype.toggle = function () {...}`. Anything else
+/// (`this.x`, `a[k]`, a call) names nothing.
+fn assignment_target(syntax: Node, source: &str) -> Option<AssignmentTarget> {
+    let mut value = syntax;
+    let mut parent = syntax.parent();
+    while let Some(node) = parent {
+        if VALUE_WRAPPERS.contains(&node.kind()) {
+            value = node;
+            parent = node.parent();
+        } else {
+            break;
+        }
+    }
+    let parent = parent.filter(|node| node.kind() == "assignment_expression")?;
+    if parent.child_by_field_name("right").map(|right| right.id()) != Some(value.id()) {
+        return None;
+    }
+    let segments = dotted_name(parent.child_by_field_name("left")?, source)?;
+    let (base_name, head) = segments.split_last()?;
+    let owner: Vec<&str> = head
+        .iter()
+        .map(String::as_str)
+        .filter(|segment| *segment != "prototype")
+        .collect();
+    Some(AssignmentTarget {
+        prototype: owner.len() < head.len(),
+        owner: owner.join("."),
+        base_name: base_name.clone(),
+    })
+}
+
+/// `a.b.c` as its segments; `None` for anything that is not identifiers joined by dots.
+fn dotted_name(node: Node, source: &str) -> Option<Vec<String>> {
+    match node.kind() {
+        "identifier" => Some(vec![text(node, source).to_string()]),
+        "member_expression" => {
+            let property = node
+                .child_by_field_name("property")
+                .filter(|property| property.kind() == "property_identifier")?;
+            let mut head = dotted_name(node.child_by_field_name("object")?, source)?;
+            head.push(text(property, source).to_string());
+            Some(head)
+        }
+        _ => None,
+    }
+}
+
+/// What a class extends, as written: `class A extends B` gives `B`, a mixin
+/// `extends Taggable(Base)` gives `Taggable(Base)`. TypeScript wraps it in an `extends_clause`,
+/// whose type arguments are left out.
+fn superclass_of(syntax: Node, source: &str) -> Option<String> {
+    let heritage = all_children(syntax)
+        .into_iter()
+        .find(|child| child.kind() == "class_heritage")?;
+    let children = named_children(heritage);
+    let target = match children
+        .iter()
+        .find(|child| child.kind() == "extends_clause")
+    {
+        Some(clause) => clause
+            .child_by_field_name("value")
+            .or_else(|| clause.named_child(0)),
+        None => children
+            .iter()
+            .find(|child| !is_comment(child.kind()) && child.kind() != "implements_clause")
+            .copied(),
+    }?;
+    Some(
+        text(target, source)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
+// --- declarations, scopes and modifiers ----------------------------------------------------------
+
+/// One name a declaration binds.
+struct Binding<'t> {
+    declarator: Node<'t>,
+    /// The identifier that names it.
+    name: Node<'t>,
+    /// `object` or `array` when the name comes out of a destructuring pattern.
+    pattern: Option<&'static str>,
+}
+
+struct SplitDeclaration<'t> {
+    bindings: Vec<Binding<'t>>,
+    /// Declarators whose values belong to the enclosing scope (the destructured ones).
+    to_parent: Vec<Node<'t>>,
+}
+
+/// The names a declaration binds, when it is more than one plain name: several declarators
+/// (`let a, b`) or a destructuring pattern (`const { title, meta: { owner } } = todo`). `None`
+/// for a single `name = value`, which stays one node, and for grammars without declarators.
+fn split_bindings(declaration: Node) -> Option<SplitDeclaration> {
+    let declarators: Vec<Node> = named_children(declaration)
+        .into_iter()
+        .filter(|child| child.kind() == "variable_declarator")
+        .collect();
+    let single_plain = declarators.len() == 1
+        && declarators[0]
+            .child_by_field_name("name")
+            .is_some_and(|name| name.kind() == "identifier");
+    if declarators.is_empty() || single_plain {
+        return None;
+    }
+    let mut split = SplitDeclaration {
+        bindings: Vec::new(),
+        to_parent: Vec::new(),
+    };
+    for declarator in declarators {
+        let Some(name) = declarator.child_by_field_name("name") else {
+            continue;
+        };
+        match name.kind() {
+            "identifier" => split.bindings.push(Binding {
+                declarator,
+                name,
+                pattern: None,
+            }),
+            "object_pattern" | "array_pattern" => {
+                let pattern = if name.kind() == "object_pattern" {
+                    "object"
+                } else {
+                    "array"
+                };
+                let mut names = Vec::new();
+                pattern_bindings(name, &mut names);
+                split.bindings.extend(names.into_iter().map(|name| Binding {
+                    declarator,
+                    name,
+                    pattern: Some(pattern),
+                }));
+                split.to_parent.push(declarator);
+            }
+            _ => {}
+        }
+    }
+    Some(split)
+}
+
+/// Every identifier a destructuring pattern binds, nested patterns, defaults and rests included.
+fn pattern_bindings<'t>(pattern: Node<'t>, out: &mut Vec<Node<'t>>) {
+    match pattern.kind() {
+        "identifier" | "shorthand_property_identifier_pattern" => out.push(pattern),
+        "pair_pattern" => {
+            if let Some(value) = pattern.child_by_field_name("value") {
+                pattern_bindings(value, out);
+            }
+        }
+        "assignment_pattern" | "object_assignment_pattern" => {
+            if let Some(left) = pattern.child_by_field_name("left") {
+                pattern_bindings(left, out);
+            }
+        }
+        "object_pattern" | "array_pattern" | "rest_pattern" => {
+            for child in named_children(pattern) {
+                pattern_bindings(child, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The outline node for one name of a split declaration. A plain declarator spans itself; a
+/// destructured name spans its identifier, with `pattern` and, when the value is a plain name,
+/// `from`. Only the first name carries the declaration's doc comment.
+fn binding_node(
+    ctx: &Ctx,
+    declaration: Node,
+    binding: &Binding,
+    first: bool,
+    qualifier: Option<&str>,
+) -> WNode {
+    let mut attrs = Attrs::new();
+    let base = text(binding.name, ctx.source).to_string();
+    let name = match qualifier {
+        Some(q) if !q.is_empty() => format!("{q}.{base}"),
+        _ => base.clone(),
+    };
+    attrs.insert("name".to_string(), name);
+    attrs.insert("baseName".to_string(), base);
+    attrs.insert("kind".to_string(), declaration.kind().to_string());
+    let plain_value = binding
+        .declarator
+        .child_by_field_name("value")
+        .filter(|value| value.kind() == "identifier")
+        .map(|value| text(value, ctx.source).to_string());
+    match binding.pattern {
+        Some(pattern) => {
+            attrs.insert("pattern".to_string(), pattern.to_string());
+            if let Some(from) = plain_value {
+                attrs.insert("from".to_string(), from);
+            }
+        }
+        None => {
+            if let Some(alias) = plain_value {
+                attrs.insert("aliasOf".to_string(), alias);
+            }
+        }
+    }
+    if block_scoped(declaration) {
+        attrs.insert("scope".to_string(), "block".to_string());
+    } else {
+        attrs.insert("declaration".to_string(), "true".to_string());
+    }
+    let range = if binding.pattern.is_some() {
+        binding.name
+    } else {
+        binding.declarator
+    };
+    attrs.insert(
+        "line".to_string(),
+        (range.start_position().row + 1).to_string(),
+    );
+    attrs.insert(
+        "endLine".to_string(),
+        (range.end_position().row + 1).to_string(),
+    );
+    if first && ctx.options.docs {
+        if let Some(doc) = doc_of(declaration, ctx.source) {
+            attrs.insert("doc".to_string(), doc);
+        }
+    }
+    if let Some(table) = &ctx.utf16 {
+        attrs.insert(
+            "startIndex".to_string(),
+            table[range.start_byte()].to_string(),
+        );
+        attrs.insert("endIndex".to_string(), table[range.end_byte()].to_string());
+    }
+    WNode {
+        tag: "variable".to_string(),
+        attrs,
+        children: Vec::new(),
+    }
+}
+
+/// Syntax whose `statement_block` body is a scope of its own, not a nested block.
+const SCOPE_HOSTS: [&str; 10] = [
+    "function_declaration",
+    "function_expression",
+    "function",
+    "generator_function_declaration",
+    "generator_function",
+    "arrow_function",
+    "method_definition",
+    "class_static_block",
+    "internal_module",
+    "module",
+];
+/// Statements a `let` or `const` can sit in directly that make it local to a block.
+const BLOCK_PARENTS: [&str; 7] = [
+    "for_statement",
+    "for_in_statement",
+    "switch_case",
+    "switch_default",
+    "labeled_statement",
+    "if_statement",
+    "else_clause",
+];
+
+/// Whether a `let`/`const` lives in a nested block (a loop, a branch, a bare `{}`), so it is
+/// local to that block rather than a name of the function or module around it. `var` is
+/// function-scoped and never is.
+fn block_scoped(declaration: Node) -> bool {
+    if declaration.kind() != "lexical_declaration" {
+        return false;
+    }
+    let Some(parent) = declaration.parent() else {
+        return false;
+    };
+    match parent.kind() {
+        "statement_block" => !parent
+            .parent()
+            .is_some_and(|host| SCOPE_HOSTS.contains(&host.kind())),
+        kind => BLOCK_PARENTS.contains(&kind),
+    }
+}
+
+/// The keywords on a callable or a class member, as attributes: `static`, `async`, `generator`
+/// (`*`), `accessor` (`get` or `set`), `access` (TypeScript's `private`, `protected`, `public`)
+/// and `readonly`. Only the node's own tokens count, never those inside its body.
+fn modifiers_of(syntax: Node, source: &str) -> Vec<(&'static str, String)> {
+    let mut found: Vec<(&'static str, String)> = Vec::new();
+    let mut add = |key: &'static str, value: &str| {
+        if !found.iter().any(|(seen, _)| *seen == key) {
+            found.push((key, value.to_string()));
+        }
+    };
+    for child in all_children(syntax) {
+        if child.is_named() {
+            if child.kind() == "accessibility_modifier" {
+                add("access", text(child, source).trim());
+            }
+            continue;
+        }
+        match child.kind() {
+            "static" => add("static", "true"),
+            "static get" => {
+                add("static", "true");
+                add("accessor", "get");
+            }
+            "async" => add("async", "true"),
+            "*" => add("generator", "true"),
+            "get" => add("accessor", "get"),
+            "set" => add("accessor", "set"),
+            "readonly" => add("readonly", "true"),
+            _ => {}
+        }
+    }
+    if syntax.kind().starts_with("generator_function") {
+        add("generator", "true");
+    }
+    found
 }
 
 /// For every byte offset (and one past the end), the UTF-16 offset of the same position.
@@ -541,10 +952,11 @@ fn doc_of(syntax: Node, source: &str) -> Option<String> {
 
 // --- names -----------------------------------------------------------------------------------------
 
-const NAME_TYPES: [&str; 4] = [
+const NAME_TYPES: [&str; 5] = [
     "identifier",
     "type_identifier",
     "property_identifier",
+    "private_property_identifier",
     "name",
 ];
 const DECLARATOR_TYPES: [&str; 3] = [
@@ -626,6 +1038,7 @@ fn describe_callable(
 ) {
     attrs.insert("callable".to_string(), "true".to_string());
     if CLASS_LIKE_PARENT_TAGS.contains(&parent_tag)
+        || (parent_tag == "property" && is_assigned_value(syntax))
         || syntax.kind() == "method_declaration"
         || syntax.kind() == "method_definition"
     {
@@ -1133,7 +1546,7 @@ pub fn declares(tag: &str, kind: &str, named: bool) -> bool {
     if tag == "type" {
         return is_declaration_kind(kind);
     }
-    SYMBOL_TAGS.contains(&tag) || tag == "variable"
+    SYMBOL_TAGS.contains(&tag) || tag == "variable" || tag == "property"
 }
 
 /// A named declaration in an outline.
@@ -1160,6 +1573,14 @@ pub struct OutlineSymbol {
 
 /// The symbols of an outline, in document order (see `structural/src/symbols.ts`).
 pub fn outline_symbols(root: &WNode) -> Vec<OutlineSymbol> {
+    symbols_and_plain_variables(root).0
+}
+
+/// The symbols of an outline, and beside them the named variables that are not symbols (no doc,
+/// no alias, not exported, not block-local). The facts step makes one of those a symbol when the
+/// file calls it by name, as with `const render = pipe(a, b)` and later `render(x)`.
+pub fn symbols_and_plain_variables(root: &WNode) -> (Vec<OutlineSymbol>, Vec<OutlineSymbol>) {
+    let mut plain = Vec::new();
     let has_exports = {
         let mut found = false;
         let mut pending = vec![root];
@@ -1242,7 +1663,11 @@ pub fn outline_symbols(root: &WNode) -> Vec<OutlineSymbol> {
                 node.attrs.get("params").cloned(),
                 None,
             ));
-        } else if node.tag == "variable" {
+        } else if node.tag == "variable" || node.tag == "property" {
+            if node.attrs.get("scope").map(String::as_str) == Some("block") {
+                continue;
+            }
+            let field = node.tag == "property";
             let callable = node
                 .children
                 .iter()
@@ -1250,24 +1675,30 @@ pub fn outline_symbols(root: &WNode) -> Vec<OutlineSymbol> {
             if let Some(callable) = callable {
                 let doc = doc.or_else(|| callable.attrs.get("doc").cloned());
                 symbols.push(make(
-                    "function",
+                    if field { "method" } else { "function" },
                     doc,
                     callable.attrs.get("signature").cloned(),
                     callable.attrs.get("params").cloned(),
                     None,
                 ));
-            } else if doc.is_some() || node.attrs.contains_key("aliasOf") {
+            } else if field
+                || doc.is_some()
+                || node.attrs.contains_key("aliasOf")
+                || exported == Some(true)
+            {
                 symbols.push(make(
-                    "variable",
+                    if field { "property" } else { "variable" },
                     doc,
                     None,
                     None,
                     node.attrs.get("aliasOf").cloned(),
                 ));
+            } else {
+                plain.push(make("variable", None, None, None, None));
             }
         }
     }
-    symbols
+    (symbols, plain)
 }
 
 /// The outline as compact W-expression text, exactly as `serializeWExpr` in
@@ -1418,5 +1849,205 @@ mod tests {
         let f = &encoded.root.children[0];
         // 'é' is one UTF-16 unit and '😀' two: `def` starts at UTF-16 offset 10 (byte offset 13).
         assert_eq!(f.attrs.get("startIndex").map(String::as_str), Some("10"));
+    }
+
+    fn script_mapping() -> LanguageMapping {
+        serde_json::from_str(include_str!(
+            "../../../structural/src/mappings/typescript.json"
+        ))
+        .expect("the bundled mapping parses")
+    }
+
+    fn encode_js(source: &str) -> EncodedFile {
+        encode_source(
+            source,
+            "javascript",
+            &script_mapping(),
+            &EncodeOptions::default(),
+        )
+        .expect("javascript is compiled in")
+    }
+
+    /// Every outline node with a name, as `(tag, name, attrs)`, in document order.
+    fn named(root: &WNode) -> Vec<(String, String, Attrs)> {
+        let mut out = Vec::new();
+        let mut pending = vec![root];
+        while let Some(node) = pending.pop() {
+            if let Some(name) = node.attrs.get("name") {
+                out.push((node.tag.clone(), name.clone(), node.attrs.clone()));
+            }
+            pending.extend(node.children.iter().rev());
+        }
+        out
+    }
+
+    fn attr<'a>(attrs: &'a Attrs, key: &str) -> Option<&'a str> {
+        attrs.get(key).map(String::as_str)
+    }
+
+    #[test]
+    fn every_declared_name_is_a_node_and_patterns_give_their_names() {
+        let encoded = encode_js(
+            "let a, b = 2;\nconst { title, meta: { owner, due = 'x' }, ...rest } = todo;\nconst [first, , third = 0] = list();\nconst one = other;\n",
+        );
+        let nodes = named(&encoded.root);
+        let names: Vec<&str> = nodes.iter().map(|(_, name, _)| name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["a", "b", "title", "owner", "due", "rest", "first", "third", "one"]
+        );
+        let owner = &nodes[3].2;
+        assert_eq!(attr(owner, "pattern"), Some("object"));
+        assert_eq!(attr(owner, "from"), Some("todo"));
+        assert_eq!(attr(owner, "aliasOf"), None);
+        assert_eq!(attr(&nodes[6].2, "pattern"), Some("array"));
+        assert_eq!(attr(&nodes[6].2, "from"), None);
+        // A single plain declarator is still one node for the whole declaration.
+        assert_eq!(attr(&nodes[8].2, "aliasOf"), Some("other"));
+        assert!(nodes.iter().all(|(tag, _, attrs)| tag == "variable"
+            && attr(attrs, "kind") == Some("lexical_declaration")
+            && attr(attrs, "declaration") == Some("true")));
+    }
+
+    #[test]
+    fn a_callable_in_one_of_several_declarators_is_named_by_it() {
+        let encoded = encode_js("const a = 1, run = () => a;\n");
+        let run = &encoded.root.children[1];
+        assert_eq!(attr(&run.attrs, "name"), Some("run"));
+        assert_eq!(
+            attr(&run.children[0].attrs, "assignedTo"),
+            Some("run"),
+            "the arrow sits under its own declarator's node"
+        );
+        let symbols: Vec<_> = encoded
+            .symbols
+            .iter()
+            .map(|s| (s.kind.as_str(), s.name.as_str()))
+            .collect();
+        assert_eq!(symbols, vec![("function", "run")]);
+    }
+
+    #[test]
+    fn let_and_const_in_a_nested_block_are_local_to_it() {
+        let encoded = encode_js(
+            "/** Top. */\nconst top = 1;\nfor (let i = 0; i < 3; i++) {\n  /** Inner. */\n  const inner = i;\n}\nfunction f() {\n  const local = 1;\n  if (local) { let deep = 2; }\n}\nvar hoisted;\n{ var alsoHoisted = 1; }\n",
+        );
+        let scopes: Vec<(String, Option<String>, Option<String>)> = named(&encoded.root)
+            .into_iter()
+            .map(|(_, name, attrs)| {
+                (
+                    name,
+                    attrs.get("scope").cloned(),
+                    attrs.get("declaration").cloned(),
+                )
+            })
+            .collect();
+        let block = || (Some("block".to_string()), None);
+        let declared = || (None, Some("true".to_string()));
+        let expected = vec![
+            ("top", declared()),
+            ("i", block()),
+            ("inner", block()),
+            ("f", declared()),
+            ("f.local", declared()),
+            ("f.deep", block()),
+            ("hoisted", declared()),
+            ("alsoHoisted", declared()),
+        ];
+        let expected: Vec<_> = expected
+            .into_iter()
+            .map(|(name, (scope, declaration))| (name.to_string(), scope, declaration))
+            .collect();
+        assert_eq!(scopes, expected);
+        // Block-local names are never symbols, documented or not.
+        let options = EncodeOptions {
+            docs: true,
+            ..Default::default()
+        };
+        let documented = encode_source(
+            "for (const x of xs) {\n  /** Doc. */\n  const inner = x;\n}\n",
+            "javascript",
+            &script_mapping(),
+            &options,
+        )
+        .unwrap();
+        assert!(documented.symbols.is_empty());
+    }
+
+    #[test]
+    fn class_members_carry_fields_static_blocks_and_modifiers() {
+        let encoded = encode_js(
+            "class Todo {\n  static #next = 1;\n  title = '';\n  onDone = () => this.title;\n  static { Todo.ready = true; }\n  get done() { return 1; }\n  set done(v) {}\n  static from(j) {}\n  async *stream() {}\n  #stamp() {}\n}\nasync function load() {}\nfunction* ids() {}\n",
+        );
+        let class = &encoded.root.children[0];
+        let members: Vec<(&str, Option<&str>)> = class
+            .children
+            .iter()
+            .map(|child| (child.tag.as_str(), attr(&child.attrs, "name")))
+            .collect();
+        assert_eq!(
+            members,
+            vec![
+                ("property", Some("Todo.#next")),
+                ("property", Some("Todo.title")),
+                ("property", Some("Todo.onDone")),
+                ("initializer", None),
+                ("method", Some("Todo.done")),
+                ("method", Some("Todo.done")),
+                ("method", Some("Todo.from")),
+                ("method", Some("Todo.stream")),
+                ("method", Some("Todo.#stamp")),
+            ]
+        );
+        let at = |index: usize, key: &str| attr(&class.children[index].attrs, key);
+        assert_eq!(at(0, "static"), Some("true"));
+        assert_eq!(at(1, "static"), None);
+        assert_eq!(at(4, "accessor"), Some("get"));
+        assert_eq!(at(5, "accessor"), Some("set"));
+        assert_eq!(at(6, "static"), Some("true"));
+        assert_eq!(at(7, "async"), Some("true"));
+        assert_eq!(at(7, "generator"), Some("true"));
+        let held = &class.children[2].children[0];
+        assert_eq!(attr(&held.attrs, "assignedTo"), Some("Todo.onDone"));
+        assert_eq!(attr(&held.attrs, "isMethod"), Some("true"));
+        assert_eq!(attr(&encoded.root.children[1].attrs, "async"), Some("true"));
+        assert_eq!(
+            attr(&encoded.root.children[2].attrs, "generator"),
+            Some("true")
+        );
+
+        let symbols: Vec<_> = encoded
+            .symbols
+            .iter()
+            .take(4)
+            .map(|s| (s.kind.as_str(), s.name.as_str()))
+            .collect();
+        assert_eq!(
+            symbols,
+            vec![
+                ("class", "Todo"),
+                ("property", "Todo.#next"),
+                ("property", "Todo.title"),
+                ("method", "Todo.onDone"),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_exported_variable_is_a_symbol_without_a_doc() {
+        let encoded = encode_js("export const KEY = 'k';\nconst hidden = 1;\nexport let a, b;\n");
+        let symbols: Vec<_> = encoded
+            .symbols
+            .iter()
+            .map(|s| (s.kind.as_str(), s.name.as_str(), s.exported))
+            .collect();
+        assert_eq!(
+            symbols,
+            vec![
+                ("variable", "KEY", Some(true)),
+                ("variable", "a", Some(true)),
+                ("variable", "b", Some(true)),
+            ]
+        );
     }
 }

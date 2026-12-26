@@ -132,6 +132,7 @@ export class GraphLinker {
   readonly #named = new Map<string, Promise<ReadonlySet<string>>>();
   readonly #nearest = new Map<string, Promise<readonly SymbolFact[]>>();
   readonly #typed = new Map<string, Promise<readonly TypeFact[]>>();
+  readonly #packages = new Map<string, Promise<ReadonlyMap<string, readonly SymbolFact[]>>>();
 
   constructor(store: IndexStore, resolver: ImportResolver) {
     this.#store = store;
@@ -174,6 +175,46 @@ export class GraphLinker {
   }
 
   // --- what FileLink asks of the rest of the index ---------------------------------------------
+
+  /**
+   * Go: the top-level declarations called `name` in the other files of `path`'s package. Every
+   * file of a package sees every other's declarations without an import. A package is its
+   * directory; test files (`_test.go`) see the package, and the package does not see them.
+   */
+  async goPackageDeclarations(path: string, name: string): Promise<readonly SymbolFact[]> {
+    const slash = path.lastIndexOf('/');
+    const directory = slash < 0 ? '' : path.slice(0, slash);
+    let known = this.#packages.get(directory);
+    if (!known) {
+      known = this.#loadPackage(directory);
+      this.#packages.set(directory, known);
+    }
+    const isTest = path.endsWith('_test.go');
+    return ((await known).get(name) ?? []).filter(
+      (symbol) => symbol.path !== path && (isTest || !symbol.path.endsWith('_test.go')),
+    );
+  }
+
+  async #loadPackage(directory: string): Promise<ReadonlyMap<string, readonly SymbolFact[]>> {
+    const byName = new Map<string, SymbolFact[]>();
+    let cursor: string | undefined;
+    do {
+      const page: Page<SymbolFact> = await this.#store.findSymbols({
+        ...(directory === '' ? {} : { pathPrefix: `${directory}/` }),
+        ...(cursor === undefined ? {} : { cursor }),
+      });
+      for (const symbol of page.items) {
+        const slash = symbol.path.lastIndexOf('/');
+        const inDirectory = (slash < 0 ? '' : symbol.path.slice(0, slash)) === directory;
+        if (!inDirectory || !symbol.path.endsWith('.go')) continue;
+        // Only a top-level declaration is named bare; a method is reached through its value.
+        if (symbol.parentId !== undefined || symbol.kind === 'method') continue;
+        push(byName, symbol.baseName, symbol);
+      }
+      cursor = page.nextCursor ?? undefined;
+    } while (cursor !== undefined);
+    return byName;
+  }
 
   resolveImport(from: string, fact: ImportFact, language: string): Promise<ResolvedImport> {
     const key = `${from}\u0000${fact.specifier}\u0000${fact.bindings.map((b) => b.imported).join(',')}`;
@@ -722,6 +763,10 @@ class FileLink {
       }
       if (call.kind === 'new' && this.#facts.language === 'php') {
         return this.#newInstance(call.name, caller);
+      }
+      if (this.#facts.language === 'go') {
+        const inPackage = await this.#linker.goPackageDeclarations(this.#facts.path, call.name);
+        if (inPackage.length > 0) return { kind: 'symbol', ids: inPackage.map((s) => s.id) };
       }
       return { kind: 'unresolved', reason: 'not declared here or imported' };
     }

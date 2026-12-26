@@ -1,13 +1,14 @@
 import { describe, expect, test } from 'bun:test';
 import { dirname, join } from 'node:path';
 import { InvalidArgumentError } from '@cntxt-labs/anvesa-core';
+import { NativeDenseMissingError } from './errors.ts';
 import {
   isRustDenseAvailable,
   loadRustDense,
+  requireRustDense,
   rustDenseBindingCandidates,
-  setRustDenseEnabled,
 } from './rust-bridge.ts';
-import { batchDotProduct, batchScanTopK, dot, normalize } from './vectors.ts';
+import { dot, normalize } from './vectors.ts';
 
 function scalarDot(a: Float32Array, b: Float32Array): number {
   let sum = 0;
@@ -31,10 +32,8 @@ function scalarNormalize(vector: Float32Array): Float32Array {
   return out;
 }
 
-// The native binding is built by `cargo build -p anvesa-napi` and is not checked in, so a checkout
-// without it (CI, a fresh clone) skips the tests that need it rather than failing on its absence.
-// The pure-TS fallback tests below run either way.
-const nativeTest = test.skipIf(loadRustDense() === null);
+// The addon is required: build it with `bun run native:build` before testing. These tests fail,
+// rather than skip, when it is missing.
 
 describe('Rust Native SIMD Bridge (anv-ja8)', () => {
   test('native dense candidates include the packaged runtime path', () => {
@@ -42,7 +41,7 @@ describe('Rust Native SIMD Bridge (anv-ja8)', () => {
     expect(candidates).toContain(join(dirname(process.execPath), 'runtime', 'anvesa_napi.node'));
   });
 
-  nativeTest('native bridge loads and detects availability', () => {
+  test('native bridge loads and detects availability', () => {
     const available = isRustDenseAvailable();
     expect(available).toBe(true);
 
@@ -110,9 +109,8 @@ describe('Rust Native SIMD Bridge (anv-ja8)', () => {
     );
   });
 
-  nativeTest('batchScanTopK accurately ranks vectors directly in contiguous native memory', () => {
-    const bridge = loadRustDense();
-    if (!bridge) return;
+  test('batchScanTopK accurately ranks vectors directly in contiguous native memory', () => {
+    const bridge = requireRustDense('test');
 
     const dims = 4;
     const numVectors = 5;
@@ -143,9 +141,8 @@ describe('Rust Native SIMD Bridge (anv-ja8)', () => {
     expect(top3[1]?.score).toBeGreaterThan(top3[2]?.score ?? 0);
   });
 
-  nativeTest('batchDotProduct computes all scores in a single native SIMD pass', () => {
-    const bridge = loadRustDense();
-    if (!bridge) return;
+  test('batchDotProduct computes all scores in a single native SIMD pass', () => {
+    const bridge = requireRustDense('test');
 
     const dims = 3;
     const query = new Float32Array([1, 2, 3]);
@@ -165,52 +162,27 @@ describe('Rust Native SIMD Bridge (anv-ja8)', () => {
     expect(Math.abs((scores[2] ?? 0) - 6)).toBeLessThan(1e-5);
   });
 
-  test('TS wrapper batchScanTopK and batchDotProduct achieve 100% mathematical parity in pure TS mode', () => {
+  test('without the addon every vector operation fails at once, saying how to build it', () => {
+    const before = process.env.ANVESA_DISABLE_NATIVE;
+    process.env.ANVESA_DISABLE_NATIVE = '1';
     try {
-      const dims = 4;
-      const numVectors = 5;
-      const query = normalize(new Float32Array([1, 0, 0, 0]));
-
-      const vectors = [
-        new Float32Array([1, 0, 0, 0]),
-        new Float32Array([0, 1, 0, 0]),
-        new Float32Array([Math.SQRT1_2, Math.SQRT1_2, 0, 0]),
-        new Float32Array([-1, 0, 0, 0]),
-        normalize(new Float32Array([0.9, 0.1, 0, 0])),
-      ];
-
-      const buffer = new Uint8Array(numVectors * dims * 4);
-      for (let i = 0; i < numVectors; i += 1) {
-        const vec = vectors[i];
-        if (vec) {
-          buffer.set(new Uint8Array(vec.buffer), i * dims * 4);
-        }
+      expect(loadRustDense()).toBeNull();
+      expect(() => dot(new Float32Array([1]), new Float32Array([1]))).toThrow(
+        NativeDenseMissingError,
+      );
+      expect(() => normalize(new Float32Array([1, 2]))).toThrow(NativeDenseMissingError);
+      let caught: unknown;
+      try {
+        requireRustDense('fuse rankings');
+      } catch (failure) {
+        caught = failure;
       }
-
-      // Test with native
-      setRustDenseEnabled(true);
-      const nativeTop3 = batchScanTopK(query, buffer, dims, 3);
-
-      // Test with pure TS fallback (core compiled to TS)
-      setRustDenseEnabled(false);
-      const tsTop3 = batchScanTopK(query, buffer, dims, 3);
-
-      expect(tsTop3.length).toBe(3);
-      expect(tsTop3[0]?.index).toBe(nativeTop3[0]?.index);
-      expect(tsTop3[1]?.index).toBe(nativeTop3[1]?.index);
-      expect(tsTop3[2]?.index).toBe(nativeTop3[2]?.index);
-      expect(Math.abs((tsTop3[0]?.score ?? 0) - (nativeTop3[0]?.score ?? 0))).toBeLessThan(1e-5);
-      expect(Math.abs((tsTop3[1]?.score ?? 0) - (nativeTop3[1]?.score ?? 0))).toBeLessThan(1e-5);
-
-      // Test batchDotProduct in pure TS mode
-      const tsScores = batchDotProduct(query, buffer, dims);
-      setRustDenseEnabled(true);
-      const nativeScores = batchDotProduct(query, buffer, dims);
-      for (let i = 0; i < numVectors; i++) {
-        expect(Math.abs((tsScores[i] ?? 0) - (nativeScores[i] ?? 0))).toBeLessThan(1e-5);
-      }
+      expect(caught).toBeInstanceOf(NativeDenseMissingError);
+      expect((caught as NativeDenseMissingError).code).toBe('DENSE_NATIVE_MISSING');
+      expect((caught as NativeDenseMissingError).hint).toContain('native:build');
     } finally {
-      setRustDenseEnabled(true);
+      if (before === undefined) delete process.env.ANVESA_DISABLE_NATIVE;
+      else process.env.ANVESA_DISABLE_NATIVE = before;
     }
   });
 });

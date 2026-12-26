@@ -16,10 +16,13 @@ import {
   WEXPR_FORMAT_VERSION,
   type WNode,
 } from '@cntxt-labs/anvesa-structural';
-import { extractVueScript, type SyntaxNode } from '@cntxt-labs/anvesa-syntax';
+import {
+  extractVueScript,
+  NativeSyntaxMissingError,
+  type SyntaxNode,
+} from '@cntxt-labs/anvesa-syntax';
 import { CallCollector } from './calls.ts';
 import type { FileFacts, SymbolFact } from './facts.ts';
-import { importCollectorFor } from './imports.ts';
 import { bySpan, NestingCursor, type Span } from './scope.ts';
 import { TypeCollector } from './types.ts';
 
@@ -45,8 +48,9 @@ export interface Extracted {
  * when the edges linked from the same facts do (4: every call edge keeps its own lines), so
  * indexes built before it are extracted and linked again instead of quietly lacking it.
  * 5: a single-file component is a symbol of its own.
+ * 6: a plain variable the file calls by name is a symbol, and owns the calls in its value.
  */
-const FACTS_VERSION = 5;
+const FACTS_VERSION = 6;
 
 /** Offsets locate nodes in the source; a cached outline does not need them. */
 const CACHE_OMITS: ReadonlySet<string> = new Set([ATTR.startIndex, ATTR.endIndex]);
@@ -130,7 +134,7 @@ export class FactExtractor {
     // A single-file component gains a symbol from its outline here, so it needs the outline as
     // objects; every other file only needs it as the text the index caches, printed natively.
     const printed: { file: NativeFile; input: NativeExtractInput }[] = [];
-    let outlined: { file: NativeFile; input: NativeExtractInput }[] = [];
+    const outlined: { file: NativeFile; input: NativeExtractInput }[] = [];
     for (const [index, file] of files.entries()) {
       const input = this.#nativeInput(file.path, file.source);
       if (!input) continue;
@@ -148,36 +152,29 @@ export class FactExtractor {
             [...CACHE_OMITS],
           )
         : [];
-    if (fromText === undefined) outlined = [...printed, ...outlined];
-    else {
-      for (const [at, result] of fromText.entries()) {
-        const file = printed[at]?.file;
-        if (!file || result === undefined) continue;
-        outcomes[file.index] =
-          result instanceof Error
-            ? { failure: result }
-            : { extracted: { facts: result.facts as FileFacts, wexpr: result.wexpr } };
-      }
+    for (const [at, result] of fromText.entries()) {
+      const file = printed[at]?.file;
+      if (!file || result === undefined) continue;
+      outcomes[file.index] =
+        result instanceof Error
+          ? { failure: result }
+          : { extracted: { facts: result.facts as FileFacts, wexpr: result.wexpr } };
     }
     const many =
-      outlined.length > 0
-        ? await extractFactsNativeMany(outlined.map((entry) => entry.input))
-        : undefined;
-    if (many) {
-      for (const [at, result] of many.entries()) {
-        const file = outlined[at]?.file;
-        if (!file || result === undefined) continue;
-        if (result instanceof Error) {
-          outcomes[file.index] = { failure: result };
-          continue;
-        }
-        try {
-          outcomes[file.index] = {
-            extracted: this.#finishNative(file.path, file.language, file.source, result),
-          };
-        } catch (failure) {
-          outcomes[file.index] = { failure };
-        }
+      outlined.length > 0 ? await extractFactsNativeMany(outlined.map((entry) => entry.input)) : [];
+    for (const [at, result] of many.entries()) {
+      const file = outlined[at]?.file;
+      if (!file || result === undefined) continue;
+      if (result instanceof Error) {
+        outcomes[file.index] = { failure: result };
+        continue;
+      }
+      try {
+        outcomes[file.index] = {
+          extracted: this.#finishNative(file.path, file.language, file.source, result),
+        };
+      } catch (failure) {
+        outcomes[file.index] = { failure };
       }
     }
     // Whatever was not extracted together goes the way it would alone.
@@ -192,7 +189,10 @@ export class FactExtractor {
     return outcomes as ({ extracted: Extracted } | { failure: unknown })[];
   }
 
-  /** What the addon needs to extract `path`, or `undefined` when it has no grammar or mapping. */
+  /**
+   * What the addon needs to extract `path`, or `undefined` when it is not in a built-in language
+   * with a mapping. A built-in language without one is reported by `#extractNatively`.
+   */
   #nativeInput(path: string, source: string) {
     const language = this.#engine.nativeLanguageOf({ path });
     if (language === undefined) return undefined;
@@ -223,18 +223,25 @@ export class FactExtractor {
   }
 
   /**
-   * The same facts from one native parse, for a language the addon has a grammar for; `undefined`
-   * otherwise, and the file is read on web-tree-sitter instead.
+   * The facts from one native parse, for a built-in language; `undefined` for a language added
+   * beyond them, which is read on web-tree-sitter. A built-in language is never read another way:
+   * without a mapping it is a `MappingNotFoundError`, without the addon a `NativeSyntaxMissingError`.
    */
   #extractNatively(path: string, source: string, options: ExtractOptions): Extracted | undefined {
-    const input = this.#nativeInput(path, source);
-    if (!input) return undefined;
+    const language = this.#engine.nativeLanguageOf({ path });
+    if (language === undefined) return undefined;
+    const { mapping } = this.#engine.mappings.require(language);
+    const text = language === 'vue' ? extractVueScript(source) : source;
     options.deadline?.throwIfExpired(`extract facts from ${path}`);
-    const extracted = extractFactsNative(path, input.language, input.source, input.mapping);
-    if (!extracted) return undefined;
-    return this.#finishNative(path, input.language, source, extracted);
+    const extracted = extractFactsNative(path, language, text, mapping);
+    if (!extracted) throw new NativeSyntaxMissingError(`extract facts from ${path}`);
+    return this.#finishNative(path, language, source, extracted);
   }
 
+  /**
+   * Facts for a language added beyond the built-in ones, parsed on web-tree-sitter. How such a
+   * language writes its imports is not known, so they are reported as unsupported, not as none.
+   */
   async #extractOnWasm(path: string, source: string, options: ExtractOptions): Promise<Extracted> {
     const deadline = options.deadline;
     return this.#engine.withEncoded(
@@ -246,7 +253,6 @@ export class FactExtractor {
 
         const scope = new NestingCursor(placed);
         const calls = new CallCollector((position) => scope.at(position)?.id);
-        const imports = importCollectorFor(encoded.language);
         const typeRules = this.#engine.mappings.mappingFor(encoded.language)?.typeRules;
         const types = typeRules
           ? new TypeCollector(typeRules, (position) => scope.at(position)?.id)
@@ -259,31 +265,21 @@ export class FactExtractor {
             deadline?.throwIfExpired(`extract facts from ${path}`);
           }
           calls.visit(node);
-          imports?.visit(node);
           types?.visit(node);
         }
-
-        const exports = imports?.exports ?? [];
-        // A declaration listed in `export { f }` is exported, wherever the list is.
-        const listed = new Set(exports.map((entry) => entry.local));
-        const symbols = symbolFacts(path, placed).map((symbol) =>
-          symbol.parentId === undefined && symbol.exported === false && listed.has(symbol.baseName)
-            ? { ...symbol, exported: true }
-            : symbol,
-        );
 
         const facts: FileFacts = {
           path,
           language: encoded.language,
-          symbols,
+          symbols: symbolFacts(path, placed),
           calls: calls.calls,
-          imports: imports?.imports ?? [],
-          exports,
+          imports: [],
+          exports: [],
           hasSyntaxErrors: encoded.hasSyntaxErrors,
-          importsSupported: imports !== undefined,
+          importsSupported: false,
           gaps: {
             unnamedCalls: calls.gaps.unnamedCalls,
-            computedImports: imports?.gaps.computedImports ?? 0,
+            computedImports: 0,
           },
           ...(types === undefined || types.types.length === 0 ? {} : { types: types.types }),
         };

@@ -528,6 +528,56 @@ export function plain() { next(); }
   });
 });
 
+describe('Go packages', () => {
+  const files = {
+    'go.mod': 'module example.com/app\n\ngo 1.22\n',
+    'server/handler.go': `package server
+
+func Handle() string {
+	return render(load())
+}
+`,
+    'server/render.go': `package server
+
+func render(s string) string { return s }
+
+func load() string { return "x" }
+`,
+    'server/render_test.go': `package server
+
+func fixture() string { return load() }
+`,
+    'server/other.go': `package server
+
+func Other() string { return fixture() }
+`,
+    'client/client.go': `package client
+
+func Call() string { return render("y") }
+`,
+  };
+
+  test('a bare call reaches a declaration in another file of the same package', async () => {
+    const fixture = await indexFixture(files);
+    await fixture.linker.linkAll();
+    expect((await edgesOf(fixture.store, 'server/handler.go#Handle')).sort()).toEqual([
+      `${EDGE.calls} server/render.go#load`,
+      `${EDGE.calls} server/render.go#render`,
+    ]);
+    // A test file sees the package; the package does not see its test files.
+    expect(await edgesOf(fixture.store, 'server/render_test.go#fixture')).toEqual([
+      `${EDGE.calls} server/render.go#load`,
+    ]);
+    expect(await edgesOf(fixture.store, 'server/other.go#Other')).toEqual([
+      `${EDGE.callsUnresolved} fixture`,
+    ]);
+    // Another directory is another package: reached only through an import.
+    expect(await edgesOf(fixture.store, 'client/client.go#Call')).toEqual([
+      `${EDGE.callsUnresolved} render`,
+    ]);
+  });
+});
+
 describe('Python packages', () => {
   const files = {
     'pyproject.toml': '[project]\nname = "svc"\n',

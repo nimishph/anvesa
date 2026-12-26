@@ -1,6 +1,11 @@
 import { createHash } from 'node:crypto';
 import type { Deadline } from '@cntxt-labs/anvesa-core';
-import { loadRustSyntax, type SyntaxNode, type SyntaxRuntime } from '@cntxt-labs/anvesa-syntax';
+import {
+  NativeSyntaxMissingError,
+  requireRustSyntax,
+  type SyntaxNode,
+  type SyntaxRuntime,
+} from '@cntxt-labs/anvesa-syntax';
 import { StructuralEngine } from './engine.ts';
 import { MappingTrainingError } from './errors.ts';
 import { type LanguageMapping, MappingRegistry, validateMapping } from './mapping.ts';
@@ -71,12 +76,14 @@ export async function inspectTopology(
   runtime: SyntaxRuntime,
   language: string,
   samples: readonly TrainingSample[],
-  options: { readonly deadline?: Deadline; readonly native?: boolean } = {},
+  options: { readonly deadline?: Deadline } = {},
 ): Promise<Topology> {
-  if (options.native !== false && isNativeLanguage(language)) {
+  // A built-in language is read natively or not at all; any other on web-tree-sitter.
+  if (isNativeLanguage(language)) {
     options.deadline?.throwIfExpired(`learn from ${samples.length} samples`);
     const native = inspectTopologyNative(language, samples);
-    if (native) return native;
+    if (!native) throw new NativeSyntaxMissingError(`learn the ${language} mapping`);
+    return native;
   }
   const types = new Map<string, TypeStats>();
   const withSyntaxErrors: string[] = [];
@@ -171,14 +178,12 @@ interface RawTopology {
   readonly withSyntaxErrors: readonly string[];
 }
 
-/** Node-type statistics of samples, gathered natively; `undefined` without the grammar or addon. */
+/** Node-type statistics of samples, gathered natively; `undefined` without the grammar. */
 function inspectTopologyNative(
   language: string,
   samples: readonly { readonly path: string; readonly content: string }[],
 ): Topology | undefined {
-  const inspect = loadRustSyntax()?.inspectTopologyNative;
-  if (!inspect) return undefined;
-  const json = inspect(
+  const json = requireRustSyntax(`learn the ${language} mapping`).inspectTopologyNative(
     language,
     samples.map((sample) => ({ path: sample.path, language, source: sample.content })),
   );
