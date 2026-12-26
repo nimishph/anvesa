@@ -1,4 +1,3 @@
-import type { Database } from 'bun:sqlite';
 import {
   type Card,
   type ChannelStats,
@@ -18,6 +17,7 @@ import {
 } from '@cntxt-labs/anvesa-dense';
 import { StoreCorruptError } from '../errors.ts';
 import { allRows, getRow, MEMORY_DATABASE, type StoreDatabase, statement } from './database.ts';
+import type { Database } from './native.ts';
 
 /** How often a scan checks its deadline. A pacing interval, not a limit on what is searched. */
 const DEADLINE_CHECK_EVERY = 1024;
@@ -76,73 +76,30 @@ export class SqliteVectorStore implements VectorStore {
         }
       }
 
-      statement(db, 'DELETE FROM vector_sources WHERE channel = ? AND path = ?').run(
-        update.channel,
-        update.path,
-      );
-      statement(
-        db,
-        `INSERT INTO vector_sources
-           (channel, path, model, content_hash, transformer_version, cards, quarantined)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      ).run(
-        update.channel,
-        update.path,
-        update.model,
-        update.contentHash,
-        update.transformerVersion,
-        prepared.length,
-        update.quarantined.length,
-      );
-      if (known === undefined && first !== undefined) {
-        statement(db, 'INSERT INTO vector_dims (channel, model, dims) VALUES (?, ?, ?)').run(
-          update.channel,
-          update.model,
-          first,
-        );
-      }
-
-      const insertCard = statement(
-        db,
-        `INSERT INTO cards (channel, id, path, model, group_key, card)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-      );
-      const insertVector = statement(
-        db,
-        `INSERT INTO card_vectors (channel, id, model, group_key, dims, vector)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-      );
-      // Prepared and finalised here, not cached: on bun 1.3 this cached statement, left unrun for
-      // a source with no cards, kept the database file locked and the strict close failed.
-      const insertRaw = db.prepare(
-        'INSERT OR REPLACE INTO card_vectors_raw (channel, id, vector) VALUES (?, ?, ?)',
-      );
-      try {
-        for (const { card, unit } of prepared) {
-          const group = collapseKey(card);
-          insertCard.run(
-            update.channel,
-            card.id,
-            update.path,
-            update.model,
-            group,
-            JSON.stringify(card),
-          );
-          const blob = Buffer.from(unit.buffer, unit.byteOffset, unit.byteLength);
-          insertVector.run(update.channel, card.id, update.model, group, unit.length, blob);
-          insertRaw.run(update.channel, card.id, blob);
-        }
-      } finally {
-        insertRaw.finalize();
-      }
-
-      const insertQuarantine = statement(
-        db,
-        'INSERT INTO card_quarantine (channel, path, seq, entry) VALUES (?, ?, ?, ?)',
-      );
-      update.quarantined.forEach((entry, seq) => {
-        insertQuarantine.run(update.channel, update.path, seq, JSON.stringify(entry));
+      // Every vector back to back, so they cross into Rust as one buffer.
+      const dims = expected ?? 0;
+      const vectors = new Float32Array(prepared.length * dims);
+      prepared.forEach(({ unit }, at) => {
+        vectors.set(unit, at * dims);
       });
+      db.writeSource(
+        {
+          channel: update.channel,
+          path: update.path,
+          model: update.model,
+          contentHash: update.contentHash,
+          transformerVersion: update.transformerVersion,
+          dims,
+          newDims: known === undefined && first !== undefined ? first : null,
+          cards: prepared.map(({ card }) => ({
+            id: card.id,
+            group: collapseKey(card),
+            card: JSON.stringify(card),
+          })),
+          quarantined: update.quarantined.map((entry) => JSON.stringify(entry)),
+        },
+        new Uint8Array(vectors.buffer, vectors.byteOffset, vectors.byteLength),
+      );
     });
   }
 

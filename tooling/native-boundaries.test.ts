@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { bridgeMembers, napiExports, nativeBoundaryViolations } from './native-boundaries.ts';
+import { bridgeSurface, napiSurface, nativeBoundaryViolations } from './native-boundaries.ts';
 
 /** Proves the native boundary check rejects what it claims to, on a small synthetic workspace. */
 
@@ -93,14 +93,30 @@ describe('native boundaries', () => {
     expect(rules().sort()).toEqual(['addon-unlisted', 'bridge-mismatch']);
   });
 
-  test('reads exports past attributes and js_name, and skips napi structs', () => {
-    const rust =
-      '#[napi(object)]\npub struct Hit {}\n#[napi(js_name = "scan")]\n#[allow(clippy::all)]\npub fn scan_it() {}\npub fn plain() {}\n';
-    expect([...napiExports(rust)]).toEqual(['scan']);
-    expect([
-      ...bridgeMembers(
-        'export interface RustXBinding {\n  a(): void;\n  b?(\n    c: d,\n  ): e;\n}\n',
-      ),
-    ]).toEqual(['a', 'b']);
+  test('rejects a class whose members the bridge does not all declare', () => {
+    put(
+      'crates/anvesa-napi/src/store.rs',
+      '#[napi]\npub struct NativeStoreDatabase {}\n#[napi]\nimpl NativeStoreDatabase {\n    #[napi(factory)]\n    pub fn open() {}\n    #[napi]\n    pub fn write_file(&self) {}\n}\n',
+    );
+    const bridge = (connection: string) =>
+      put(
+        'indexer/src/store/native.ts',
+        `interface NativeConnection {\n${connection}}\ninterface NativeStoreBinding {\n  readonly NativeStoreDatabase: {\n    open(): NativeConnection;\n  };\n}\n`,
+      );
+    bridge('  writeFile(): void;\n');
+    expect(rules()).toEqual([]);
+    bridge('');
+    expect(rules()).toEqual(['bridge-mismatch']);
+  });
+
+  test('reads exports past attributes and js_name, and skips napi objects', () => {
+    const surface = napiSurface(
+      '#[napi(object)]\npub struct Hit {}\n#[napi(js_name = "scan")]\n#[allow(clippy::all)]\npub fn scan_it() {}\npub fn plain() {}\n',
+    );
+    expect([...surface.exports]).toEqual(['scan']);
+    const declared = bridgeSurface(
+      'export interface RustXBinding {\n  a(): void;\n  b?(\n    c: d,\n  ): e;\n}\n',
+    );
+    expect([...declared.exports]).toEqual(['a', 'b']);
   });
 });

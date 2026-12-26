@@ -6,9 +6,9 @@ import { join } from 'node:path';
  * The shape is cli (ts) -> sdk (ts) -> core (rust), and this checks where the two languages meet:
  *
  * - which crate may depend on which, and which crate owns each native library;
- * - that only the two bridge files load the addon;
+ * - that only the bridge files load the addon;
  * - which package may call each function the addon exports, so a front end never calls it;
- * - that the bridges declare exactly the functions `anvesa-napi` exports.
+ * - that the bridges declare exactly what `anvesa-napi` exports: functions, and class members.
  *
  * Run by `bun run boundaries`. It reads source text and needs neither cargo nor a built addon.
  */
@@ -48,7 +48,16 @@ const PACKAGES = [
 ] as const;
 
 /** The only files that load the addon and declare what it exports. */
-const BRIDGES = ['syntax/src/rust-bridge.ts', 'dense/src/rust-bridge.ts'] as const;
+const BRIDGES = [
+  'syntax/src/rust-bridge.ts',
+  'dense/src/rust-bridge.ts',
+  'indexer/src/store/native.ts',
+] as const;
+
+/** Naming the addon's file, or asking where it could be, is loading it. */
+const LOADS_ADDON = /anvesa_napi\.(node|dll)|rust(Syntax|Dense)BindingCandidates/;
+/** Package entry points that only pass a bridge's helpers on. */
+const REEXPORTS: ReadonlySet<string> = new Set(['dense/src/index.ts']);
 
 /** The packages that may ask a bridge for the addon. Never a front end. */
 const LOADERS: ReadonlySet<string> = new Set([
@@ -59,7 +68,7 @@ const LOADERS: ReadonlySet<string> = new Set([
   'retriever',
 ]);
 
-/** addon function -> the packages that may call it. */
+/** addon export (a function or a class) -> the packages that may use it. */
 const CALLERS: Readonly<Record<string, readonly string[]>> = {
   dotProductSimd: ['dense'],
   normalizeSimd: ['dense'],
@@ -67,6 +76,9 @@ const CALLERS: Readonly<Record<string, readonly string[]>> = {
   batchDotProduct: ['dense'],
   scanVectorsNative: ['indexer'],
   releaseVectorScan: ['indexer'],
+  NativeStoreDatabase: ['indexer'],
+  storeMigrations: ['indexer'],
+  storeSchemaVersion: ['indexer'],
   fuseRankingsNative: ['retriever'],
   extractFileOutlineNative: ['syntax'],
   parseFilesBatchNative: ['syntax'],
@@ -169,21 +181,48 @@ function crateViolations(root: string): BoundaryViolation[] {
 const camel = (name: string): string =>
   name.replace(/_+([a-z0-9])/g, (_, letter: string) => letter.toUpperCase());
 
-/** The functions `#[napi]` exports, as JavaScript names them. */
-export function napiExports(rust: string): Set<string> {
-  const found = new Set<string>();
-  const item =
-    /#\[napi(?:\(([^)]*)\))?\]\s*(?:(?:#\[[^\]]*\]|\/\/[^\n]*)\s*)*pub (?:async )?fn (\w+)/g;
-  for (const [, options = '', name = ''] of rust.matchAll(item)) {
-    found.add(/js_name\s*=\s*"([^"]+)"/.exec(options)?.[1] ?? camel(name));
-  }
-  return found;
+export interface AddonSurface {
+  /** Exported functions and classes. */
+  readonly exports: ReadonlySet<string>;
+  /** What the classes' objects and constructors offer. */
+  readonly members: ReadonlySet<string>;
 }
 
-/** The functions a bridge's `Rust…Binding` interface declares. */
-export function bridgeMembers(source: string): Set<string> {
-  const body = /export interface Rust\w*Binding \{\n([\s\S]*?)\n\}/.exec(source)?.[1] ?? '';
-  return new Set([...body.matchAll(/^ {2}(\w+)\??\(/gm)].map(([, name = '']) => name));
+const ATTRIBUTES = String.raw`(?:(?:#\[[^\]]*\]|\/\/[^\n]*)\s*)*`;
+
+/** What `#[napi]` exports, as JavaScript names it. An item at the margin is an export, an indented one a member. */
+export function napiSurface(rust: string): AddonSurface {
+  const exports = new Set<string>();
+  const members = new Set<string>();
+  const fn = new RegExp(
+    String.raw`^([ \t]*)#\[napi(?:\(([^)]*)\))?\]\s*${ATTRIBUTES}pub (?:async )?fn (\w+)`,
+    'gm',
+  );
+  for (const [, indent = '', options = '', name = ''] of rust.matchAll(fn)) {
+    const named = /js_name\s*=\s*"([^"]+)"/.exec(options)?.[1] ?? camel(name);
+    (indent === '' ? exports : members).add(named);
+  }
+  // `#[napi(object)]` only shapes a value; a bare `#[napi]` struct is a class.
+  const classes = new RegExp(String.raw`^#\[napi\]\s*${ATTRIBUTES}pub struct (\w+)`, 'gm');
+  for (const [, name = ''] of rust.matchAll(classes)) exports.add(name);
+  return { exports, members };
+}
+
+/** What a bridge says the addon exports: its `…Binding` interface, and its `NativeConnection`. */
+export function bridgeSurface(source: string): AddonSurface {
+  const exports = new Set<string>();
+  const members = new Set<string>();
+  const binding = /interface \w+Binding \{\n([\s\S]*?)^\}/m.exec(source)?.[1] ?? '';
+  for (const [, name = ''] of binding.matchAll(/^ {2}(?:readonly )?(\w+)\??[(:]/gm)) {
+    exports.add(name);
+  }
+  // A class is declared as an object type holding its factories.
+  for (const [, name = ''] of binding.matchAll(/^ {4}(\w+)\(.*;$/gm)) members.add(name);
+  const connection = /interface NativeConnection \{\n([\s\S]*?)^\}/m.exec(source)?.[1] ?? '';
+  for (const [, name = ''] of connection.matchAll(/^ {2}(?:readonly )?(\w+)\??[(:]/gm)) {
+    members.add(name);
+  }
+  return { exports, members };
 }
 
 function sourcesOf(root: string, pkg: string): string[] {
@@ -199,17 +238,40 @@ function addonViolations(root: string): BoundaryViolation[] {
   const found: BoundaryViolation[] = [];
   const read = (path: string) => readFileSync(join(root, path), 'utf8');
 
-  const exported = napiExports(read('crates/anvesa-napi/src/lib.rs'));
+  const lib = 'crates/anvesa-napi/src';
+  const rust = readdirSync(join(root, lib))
+    .filter((file) => file.endsWith('.rs'))
+    .map((file) => napiSurface(read(`${lib}/${file}`)));
+  const exported = new Set(rust.flatMap((surface) => [...surface.exports]));
+  const members = new Set(rust.flatMap((surface) => [...surface.members]));
   const declared = new Map<string, string>();
+  const declaredMembers = new Map<string, string>();
   for (const bridge of BRIDGES) {
-    for (const name of bridgeMembers(read(bridge))) declared.set(name, bridge);
+    if (!existsSync(join(root, bridge))) continue;
+    const surface = bridgeSurface(read(bridge));
+    for (const name of surface.exports) declared.set(name, bridge);
+    for (const name of surface.members) declaredMembers.set(name, bridge);
   }
-  for (const [name, bridge] of declared) {
-    if (!exported.has(name)) {
+  for (const [names, real] of [
+    [declared, exported],
+    [declaredMembers, members],
+  ] as const) {
+    for (const [name, bridge] of names) {
+      if (!real.has(name)) {
+        found.push({
+          rule: 'bridge-mismatch',
+          where: bridge,
+          problem: `${name} is declared, but anvesa-napi does not export it`,
+        });
+      }
+    }
+  }
+  for (const name of members) {
+    if (!declaredMembers.has(name)) {
       found.push({
         rule: 'bridge-mismatch',
-        where: bridge,
-        problem: `${name} is declared, but anvesa-napi does not export it`,
+        where: lib,
+        problem: `the class member ${name} is exported, but no bridge declares it`,
       });
     }
   }
@@ -217,14 +279,14 @@ function addonViolations(root: string): BoundaryViolation[] {
     if (!declared.has(name)) {
       found.push({
         rule: 'bridge-mismatch',
-        where: 'crates/anvesa-napi/src/lib.rs',
+        where: lib,
         problem: `${name} is exported, but no bridge declares it`,
       });
     }
     if (CALLERS[name] === undefined) {
       found.push({
         rule: 'addon-unlisted',
-        where: 'crates/anvesa-napi/src/lib.rs',
+        where: lib,
         problem: `${name} has no entry in CALLERS: say which packages may call it`,
       });
     }
@@ -236,7 +298,7 @@ function addonViolations(root: string): BoundaryViolation[] {
     for (const path of sourcesOf(root, pkg)) {
       const source = read(path);
       const isBridge = (BRIDGES as readonly string[]).includes(path);
-      if (!isBridge && /anvesa_napi\.(node|dll)/.test(source)) {
+      if (!isBridge && LOADS_ADDON.test(source) && !REEXPORTS.has(path)) {
         found.push({
           rule: 'addon-loaded-outside-bridge',
           where: path,

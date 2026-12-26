@@ -7,7 +7,7 @@ export {
   type StoreOptions,
 } from './database.ts';
 export { MemoryIndexStore } from './memory-index-store.ts';
-export { MIGRATIONS, SCHEMA_VERSION } from './schema.ts';
+export { type Migration, SQLiteError, storeMigrations, storeSchemaVersion } from './native.ts';
 export type { DriftReport, Misplaced, ShardSetOptions, ShardSummary } from './shard-set.ts';
 export { ShardSet } from './shard-set.ts';
 export type { ShardedIndexOptions, ShardedVectorOptions, ShardProvider } from './sharded.ts';

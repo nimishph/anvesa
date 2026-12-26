@@ -213,6 +213,9 @@ export function makeTree(files: Readonly<Record<string, string>>): string {
 }
 
 export function cleanupTrees(): void {
+  // Bun's node:sqlite keeps a database file open after close() once a statement was prepared on it
+  // (Node does not); on Windows that file cannot be deleted until the statement is collected.
+  Bun.gc(true);
   for (const root of trees.splice(0))
     rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 }
