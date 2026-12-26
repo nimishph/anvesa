@@ -50,10 +50,17 @@ function tokenMatches(given: string | null): boolean {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-/** A request from another machine must present the token, as a header or in the query. */
+/**
+ * A request from another machine must present the token, as a header or in the query. One from this
+ * machine need not, if it comes from this page: any website open in a browser here can also send
+ * requests to localhost, so another origin, or a foreign name pointed at this address, needs it too.
+ */
 function allowed(request: Request, address: string | undefined): boolean {
-  if (isLoopback(address)) return true;
   const url = new URL(request.url);
+  const origin = request.headers.get('origin');
+  const samePage = origin === null || origin === url.origin;
+  const localName = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  if (isLoopback(address) && localName && samePage) return true;
   return tokenMatches(request.headers.get('x-reach-token') ?? url.searchParams.get('token'));
 }
 
