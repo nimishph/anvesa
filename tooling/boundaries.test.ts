@@ -45,6 +45,7 @@ function cruise(): readonly Violation[] {
       'structural/src',
       'indexer/src',
       'retriever/src',
+      'ui/src',
     ],
     cwd: tree,
     stdout: 'pipe',
@@ -81,6 +82,7 @@ describe('package boundaries', () => {
     put('structural/src/index.ts', "import '../../syntax/src/index.ts';\nexport const w = 1;\n");
     put('indexer/src/index.ts', "import '../../structural/src/index.ts';\nexport const i = 1;\n");
     put('retriever/src/index.ts', "import '../../indexer/src/index.ts';\nexport const r = 1;\n");
+    put('ui/src/index.ts', "import '../../retriever/src/index.ts';\nexport const u = 1;\n");
     expect(cruise()).toEqual([]);
   }, 20000);
 
@@ -106,6 +108,14 @@ describe('package boundaries', () => {
     );
     const rules = cruise().map((v) => v.rule.name);
     expect(rules).toContain('public-entry-only');
+  }, 20000);
+
+  test('rejects a front end reaching past the SDK', () => {
+    put('indexer/src/index.ts', 'export const i = 1;\n');
+    put('ui/src/index.ts', "import '../../indexer/src/index.ts';\nexport const u = 1;\n");
+    const rules = cruise().map((v) => v.rule.name);
+    expect(rules).toContain('ui-allowed-deps');
+    put('ui/src/index.ts', "import '../../retriever/src/index.ts';\nexport const u = 1;\n");
   }, 20000);
 
   test('rejects circular imports', () => {
